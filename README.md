@@ -1,1 +1,141 @@
-# thuncat
+# Catalogo
+
+Catalogo da collezione: foto, acquisti, vendite, stime e riepilogo.
+Backend in **Flask** + **SQLite**, interfaccia mobile-first in italiano.
+
+## Funzioni
+
+- **Collezione / Archivio**: i pezzi in collezione e quelli venduti (archiviati).
+- **Ricerca** su nome, colore, collezione, venditore, acquirente e date.
+- **Nuovo pezzo / modifica**: nome, colore, collezione, data e prezzo d'acquisto, venditore, stima (prezzo e data, di default oggi), vendita (prezzo, data, acquirente).
+- **Foto**: "Scatta foto" apre la fotocamera del telefono; "Dalla galleria" sceglie immagini esistenti. Più foto per pezzo. Le foto vengono ridimensionate sul telefono e di nuovo sul server (massimo 1600 px, JPEG).
+- **Modifica foto**: toccando una foto nel modulo si apre l'editor: ritaglio (libero, 1:1, 4:3, 3:4, 16:9), luce, contrasto, colore, calore, e annotazioni con penna (colore e spessore a scelta) o testo.
+- **Foto nel dettaglio**: la foto si vede intera, nella sua proporzione; un clic la ingrandisce al 50% o al 70% dello schermo, un altro clic la chiude.
+- **Vista tabella** (computer): tutti i campi di ogni pezzo in una tabella, con miniatura; si modifica direttamente e si salva riga per riga. Le foto non si cambiano qui, e le note si gestiscono dalla scheda del pezzo.
+- **Backup**: nel Riepilogo, "Scarica backup (ZIP)" esporta tutti i tuoi pezzi con stime, note e foto. "Ripristina da ZIP" aggiunge i pezzi di un backup a quelli esistenti (non cancella nulla).
+- **Suggerimenti**: nomi, colori e collezioni già usati; digitando un nome noto vengono compilati collezione e colore se vuoti.
+- **Storico delle stime**: ogni cambio di prezzo o data aggiunge una voce.
+- **Riepilogo**: valore stimato, costo della collezione, incassi, margine sui venduti, i pezzi più preziosi e il totale per collezione.
+
+## Struttura
+
+```
+app.py              backend Flask: API REST, SQLite, gestione foto
+run.sh            script di avvio (permessi, venv, server waitress)
+serve.py            server di produzione waitress (usato da run.sh)
+manage.py           gestione profili da riga di comando
+requirements.txt    dipendenze Python
+static/
+  index.html        shell dell'app
+  styles.css        stile (chiaro e scuro automatici)
+  app.js            interfaccia: router a hash, moduli, riepilogo
+  manifest.webmanifest, icon.svg, icon-*.png, apple-touch-icon.png, favicon.ico   icone e installazione sul telefono
+catalogo.db          creato al primo avvio (dati)
+uploads/            foto caricate (creato al primo avvio)
+```
+
+## Avvio
+
+```bash
+cd /home/valerio/MyProjects/catalogo
+./run.sh            # produzione: waitress su 127.0.0.1:5000, dietro Apache con HTTPS
+./run.sh --locale   # prove in rete locale: http://<IP-del-computer>:5000 (senza HTTPS)
+```
+
+`run.sh` crea l'ambiente virtuale e installa le dipendenze se mancano, sistema i permessi
+(database e chiave `600`, cartella foto `700`), rifiuta di partire come root e avvia
+`serve.py` (server **waitress**, non il server di sviluppo di Flask).
+
+Variabili d'ambiente:
+
+| Variabile | Effetto |
+|---|---|
+| `CATALOGO_PORT` | porta (default 5000) |
+| `CATALOGO_REGISTRATION=0` | chiude la registrazione di nuovi profili |
+| `CATALOGO_SECRET_KEY` | chiave di firma dei cookie (altrimenti `.secret_key`) |
+
+### Apache (reverse proxy HTTPS)
+
+Moduli: `a2enmod proxy proxy_http headers ssl`. Nel VirtualHost `*:443`:
+
+```apache
+ProxyPreserveHost On
+RequestHeader set X-Forwarded-Proto "https"
+ProxyPass        / http://127.0.0.1:5000/
+ProxyPassReverse / http://127.0.0.1:5000/
+# i backup ZIP possono essere grandi
+LimitRequestBody 524288000
+```
+
+Il VirtualHost `*:80` dovrebbe solo reindirizzare a HTTPS (`Redirect permanent / https://tuo.dominio/`).
+L'app si fida delle intestazioni `X-Forwarded-*` solo se arrivano da `127.0.0.1`, quindi Apache
+deve girare sulla stessa macchina.
+
+**Attenzione:** con `./run.sh` (senza `--locale`) il cookie è `Secure` e il login funziona solo
+attraverso HTTPS.
+
+## Accesso e profili
+
+- Chi si registra crea un profilo **disabilitato**: non può accedere finché un amministratore non lo abilita dalla riga di comando.
+- Il login usa un cookie di sessione firmato (`HttpOnly`, `SameSite=Lax`). Con la casella **Ricordami** il cookie dura 30 giorni.
+- Ogni utente vede solo i propri pezzi, note e foto.
+- La chiave di firma è in `.secret_key` (creato al primo avvio), oppure nella variabile `CATALOGO_SECRET_KEY`.
+- Dietro HTTPS il cookie è `Secure` (lo imposta `./run.sh`).
+
+### Sicurezza
+
+- **Tentativi di accesso limitati**: dopo 5 password errate per lo stesso utente (o 20 dallo stesso IP) il login si blocca per 15 minuti; massimo 5 registrazioni all'ora per IP.
+- **Anti-CSRF**: le richieste che modificano dati devono avere `Origin` (o `Referer`) uguale al sito.
+- **Intestazioni**: Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`, HSTS dietro HTTPS, `no-store` su API e foto.
+- **Sessioni revocabili**: cambio password, `disabilita` e `disconnetti` invalidano i cookie già emessi.
+- **Login**: tempi uguali per utenti esistenti e non; la registrazione non rivela se un nome è già in uso.
+- **Limiti**: 30 MB per richiesta (500 MB per il ripristino); il backup ZIP viene controllato prima di essere decompresso; immagini oltre 40 megapixel rifiutate.
+- **Dipendenze** fissate in `requirements.txt`; controllale ogni tanto con `pip install pip-audit && pip-audit`.
+
+Gestione profili con `manage.py`:
+
+```bash
+python manage.py elenco              # elenco profili e stato
+python manage.py abilita mario       # abilita un profilo in attesa
+python manage.py disabilita mario    # blocca l'accesso
+python manage.py password mario      # imposta una nuova password (chiude le sessioni aperte)
+python manage.py disconnetti mario   # chiude le sessioni su tutti i dispositivi
+python manage.py elimina mario       # elimina il profilo e i suoi pezzi (chiede conferma)
+python manage.py adotta mario        # assegna a un profilo i pezzi creati prima dei login
+```
+
+## Stato, scatola, posizione e note
+
+- **Stato**: Nuovo, Ottimo, Buono, Discreto, Da restaurare.
+- **Scatola**: sì/no.
+- **Posizione**: dove è conservato il pezzo (con suggerimenti dalle posizioni già usate).
+- **Note**: più note per pezzo, con data e ora, eliminabili singolarmente.
+- **Misure e peso**: altezza, larghezza, profondità (cm) e peso (g).
+- **Più pezzi dello stesso articolo**: ogni pezzo è un record separato. Chi ha lo stesso nome viene raggruppato: le card mostrano `×N`, il dettaglio elenca gli altri pezzi indicando se hanno lo stesso colore o un colore diverso, e il modulo avvisa quando stai inserendo un articolo già presente.
+
+## API
+
+| Metodo | Percorso | Descrizione |
+| --- | --- | --- |
+| GET | `/api/items?filter=collection\|archive\|all&q=` | Elenco con ricerca |
+| POST | `/api/items` | Crea (multipart: campi + `photos`) |
+| GET | `/api/items/<id>` | Dettaglio |
+| PUT | `/api/items/<id>` | Modifica (multipart; `rimuovi_foto` = id da eliminare) |
+| DELETE | `/api/items/<id>` | Elimina pezzo e foto |
+| GET | `/api/suggestions` | Nomi, colori e collezioni già usati |
+| GET | `/api/summary` | Dati del riepilogo |
+| GET/POST | `/api/packages` | Elenco / creazione dei pacchi (prenotazioni) |
+| GET/PUT/DELETE | `/api/packages/<id>` | Dettaglio, modifica, eliminazione di un pacco non spedito |
+| POST | `/api/packages/<id>/ship` | Conferma la spedizione: i pezzi diventano venduti al prezzo del pacco |
+| POST | `/api/register` | Registrazione (profilo disabilitato) |
+| POST | `/api/login` | Accesso (`ricordami` per il cookie persistente) |
+| POST | `/api/logout` | Chiude la sessione |
+| GET | `/api/me` | Utente corrente (401 se non autenticato) |
+| POST | `/api/items/<id>/notes` | Aggiunge una nota (JSON `{text}`) |
+| DELETE | `/api/notes/<id>` | Elimina una nota |
+
+## Note
+
+- I dati stanno in `catalogo.db` e le foto in `uploads/`: fai una copia di entrambi per il backup, insieme a `.secret_key`.
+- Il login non ha limite ai tentativi: per un uso esposto aggiungi un limitatore o un reverse proxy.
+- Le modifiche all'interfaccia si vedono subito dopo un ricaricamento; non serve riavviare il server.

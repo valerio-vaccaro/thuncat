@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#7a3e2b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Catalogo">
+  <title>Catalogo · La mia collezione</title>
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/favicon.ico" sizes="48x48">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/pezzi/collezione">
+      <span class="logo" aria-hidden="true">T</span>
+      <span class="brand-name">Catalogo</span>
+    </a>
+    <div class="top-actions" id="azioni" hidden>
+      <a class="btn primary small" href="#/nuovo" aria-label="Nuovo pezzo"><span class="long">+ Nuovo pezzo</span><span aria-hidden="true">+</span></a>
+      <span class="user-chip" id="utente"></span>
+      <button class="btn ghost small" id="esci" type="button">Esci</button>
+    </div>
+  </header>
+
+  <main id="app" class="container" aria-live="polite"></main>
+
+  <nav class="nav" id="nav" aria-label="Navigazione principale" hidden>
+    <a data-r="collezione" href="#/pezzi/collezione">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4v10l-8 4-8-4V7zm8 2.2L6.5 6.6 4.6 7.6 12 11.4l7.4-3.8-1.9-1-5.5 2.6zM5.5 9.2v7.6l5.5 2.7v-7.6L5.5 9.2zm13 0l-5.5 2.7v7.6l5.5-2.7V9.2z"/></svg>
+      <span>Collezione</span>
+    </a>
+    <a data-r="archivio" href="#/pezzi/archivio">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v4H3V4zm1 6h16v10H4V10zm5 2v2h6v-2H9z"/></svg>
+      <span>Archivio</span>
+    </a>
+    <a data-r="pacchi" href="#/pacchi">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 5h14v3h4l4 4.5V17h-2.2a3 3 0 01-5.6 0H9.8a3 3 0 01-5.6 0H1V5zm14 5v3.5h5.6L18.1 10H15zM7 15.5a1.5 1.5 0 100 3 1.5 1.5 0 000-3zm11 0a1.5 1.5 0 100 3 1.5 1.5 0 000-3z"/></svg>
+      <span>Prenotazioni</span>
+    </a>
+    <a data-r="riepilogo" href="#/riepilogo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10h4v10H4zm6 0V4h4v16h-4zm6 0v-7h4v7h-4z"/></svg>
+      <span>Riepilogo</span>
+    </a>
+  </nav>
+
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
