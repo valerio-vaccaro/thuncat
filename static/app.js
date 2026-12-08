@@ -1662,6 +1662,10 @@ async function moduloPacco(id) {
 function renderPagamenti(p) {
   const box = $('#pagamenti');
   if (!box) return;
+  if (!Array.isArray(p.payments)) {  // server non aggiornato: mancano i campi dei pagamenti
+    box.innerHTML = '<h2>Pagamenti</h2><p class="muted">Pagamenti non disponibili: riavvia il server per attivarli.</p>';
+    return;
+  }
   box.dataset.resto = p.remaining;
   const stato = p.remaining > 0 ? `<strong class="da-pagare">${euro(p.remaining)}</strong>`
     : p.remaining < 0 ? `<strong>${euro(-p.remaining)}</strong>` : `<strong class="saldato">${euro(0)}</strong>`;
@@ -1695,7 +1699,7 @@ function renderPagamenti(p) {
 function renderNotePacco(p) {
   const box = $('#note-pacco');
   if (!box) return;
-  box.innerHTML = p.log.length
+  box.innerHTML = p.log?.length
     ? `<ul class="notes">${p.log.map(n => `
         <li class="note"><p>${esc(n.text)}</p>
           <footer><span>${dataOra(n.created_at)}</span><button class="del" type="button" data-del-nota-pacco="${n.id}">Elimina</button></footer>
