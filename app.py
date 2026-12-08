@@ -29,6 +29,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from nota_pdf import package_pdf
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 UPLOAD_DIR = BASE_DIR / "uploads"
@@ -200,6 +202,19 @@ CREATE INDEX IF NOT EXISTS idx_pnotes_package ON package_notes(package_id);
 CREATE INDEX IF NOT EXISTS idx_packages_user ON packages(user_id);
 CREATE INDEX IF NOT EXISTS idx_estimates_item ON estimates(item_id);
 CREATE INDEX IF NOT EXISTS idx_photos_item ON photos(item_id);
+CREATE TABLE IF NOT EXISTS tags (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name    TEXT NOT NULL COLLATE NOCASE,
+    colour  TEXT NOT NULL,             -- colore dell'etichetta (#rrggbb), diverso per ogni etichetta
+    UNIQUE (user_id, name)
+);
+CREATE TABLE IF NOT EXISTS item_tags (
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (item_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
 """
 
 
@@ -511,6 +526,72 @@ def _fetch_row(db: sqlite3.Connection, item_id: int) -> sqlite3.Row:
     return row
 
 
+# ---------- etichette (tag) dei pezzi ----------
+
+# Colori delle etichette, ben distinti tra loro e leggibili con testo bianco.
+TAG_COLOURS = ("#c0392b", "#2f6fb0", "#3c8d5a", "#8e44ad", "#d35400", "#16808a", "#b7950b", "#c2185b",
+               "#5d6d7e", "#6d4c41", "#1e8449", "#3949ab", "#ad1457", "#00897b", "#7d6608", "#a04000")
+MAX_TAG = 40
+MAX_TAGS_PER_ITEM = 30
+
+
+def _item_tags(db: sqlite3.Connection, item_id: int) -> list[dict]:
+    return [dict(r) for r in db.execute(
+        """SELECT t.id, t.name, t.colour FROM item_tags it JOIN tags t ON t.id = it.tag_id
+           WHERE it.item_id = ? ORDER BY t.name COLLATE NOCASE""", (item_id,))]
+
+
+def _tag_colour(db: sqlite3.Connection, user_id: int) -> str:
+    """Colore per un'etichetta nuova: il primo della tavolozza non ancora usato, poi il meno usato."""
+    usati = Counter(r["colour"] for r in db.execute("SELECT colour FROM tags WHERE user_id = ?", (user_id,)))
+    return min(TAG_COLOURS, key=lambda c: (usati[c], TAG_COLOURS.index(c)))
+
+
+def _tag_id(db: sqlite3.Connection, user_id: int, nome: str, colour: str | None = None) -> int:
+    """Id dell'etichetta con quel nome (senza distinguere maiuscole), creandola se manca."""
+    row = db.execute("SELECT id FROM tags WHERE user_id = ? AND name = ?", (user_id, nome)).fetchone()
+    if row:
+        return row["id"]
+    if not (colour and re.fullmatch(r"#[0-9a-fA-F]{6}", colour)):
+        colour = _tag_colour(db, user_id)
+    return db.execute("INSERT INTO tags (user_id, name, colour) VALUES (?, ?, ?)",
+                      (user_id, nome, colour)).lastrowid
+
+
+def _tag_name(v) -> str | None:
+    nome = " ".join(str(v or "").split())  # spazi multipli ridotti a uno
+    if not nome:
+        return None
+    if len(nome) > MAX_TAG:
+        abort(400, description=f"Etichetta troppo lunga (massimo {MAX_TAG} caratteri): {nome[:MAX_TAG]}…")
+    return nome
+
+
+def _set_item_tags(db: sqlite3.Connection, item_id: int, nomi: list) -> None:
+    visti, puliti = set(), []
+    for v in nomi:
+        nome = _tag_name(v)
+        if nome and nome.casefold() not in visti:
+            visti.add(nome.casefold())
+            puliti.append(nome)
+    if len(puliti) > MAX_TAGS_PER_ITEM:
+        abort(400, description=f"Troppe etichette (massimo {MAX_TAGS_PER_ITEM} per pezzo).")
+    db.execute("DELETE FROM item_tags WHERE item_id = ?", (item_id,))
+    for nome in puliti:
+        db.execute("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)",
+                   (item_id, _tag_id(db, g.user["id"], nome)))
+
+
+def _drop_unused_tags(db: sqlite3.Connection) -> None:
+    """Le etichette non più usate da nessun pezzo spariscono."""
+    db.execute("""DELETE FROM tags WHERE user_id = ?
+                  AND id NOT IN (SELECT DISTINCT tag_id FROM item_tags)""", (g.user["id"],))
+
+
+def _is_reserved(pacco) -> bool:
+    return pacco is not None and pacco["shipped_on"] is None and pacco["status"] == "preparato"
+
+
 def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     iid = row["id"]
     estimates = [dict(r) for r in db.execute(
@@ -521,8 +602,8 @@ def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     notes = [dict(r) for r in db.execute(
         "SELECT id, text, created_at FROM notes WHERE item_id = ? ORDER BY id DESC", (iid,))]
     pacco = db.execute(
-        """SELECT p.id, p.shipped_on, pi.price FROM package_items pi JOIN packages p ON p.id = pi.package_id
-           WHERE pi.item_id = ?""", (iid,)).fetchone()
+        """SELECT p.id, p.shipped_on, p.status, p.name, pi.price FROM package_items pi
+           JOIN packages p ON p.id = pi.package_id WHERE pi.item_id = ?""", (iid,)).fetchone()
     return {
         "id": iid,
         "name": row["name"],
@@ -545,10 +626,12 @@ def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "depth_cm": row["depth_cm"],
         "weight_g": row["weight_g"],
         "notes": notes,
-        # Prenotato: è in un pacco non ancora spedito.
-        "reserved": pacco is not None and pacco["shipped_on"] is None,
-        "package": {"id": pacco["id"], "shipped": pacco["shipped_on"] is not None, "price": pacco["price"]}
-                   if pacco else None,
+        "tags": _item_tags(db, iid),
+        # Prenotato: è in un pacco «Preparato» non ancora spedito (e da lì sta in archivio).
+        # In un pacco «In preparazione» il pezzo resta in collezione, ma è già legato a quel pacco.
+        "reserved": _is_reserved(pacco),
+        "package": {"id": pacco["id"], "name": pacco["name"], "status": pacco["status"],
+                    "shipped": pacco["shipped_on"] is not None, "price": pacco["price"]} if pacco else None,
     }
 
 
@@ -645,6 +728,11 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
             db.execute("INSERT INTO estimates (item_id, price, date) VALUES (?, ?, ?)",
                        (item_id, est_price, est_date))
 
+    # Etichette: solo se il modulo le gestisce (la vista tabella non le invia e le lascia com'erano).
+    if "tags_present" in form:
+        _set_item_tags(db, item_id, form.getlist("tags"))
+        _drop_unused_tags(db)
+
     # Foto da rimuovere (solo quelle che appartengono a questo pezzo).
     to_delete = []
     for raw in form.getlist("rimuovi_foto"):
@@ -734,17 +822,26 @@ def list_items():
     db = get_db()
     all_rows = _user_items(db)
     counts = Counter(r["name"].casefold() for r in all_rows)  # pezzi per articolo
+    # Pezzi prenotati (pacco «Preparato» non spedito): vanno in archivio insieme ai venduti.
+    prenotati = {r["item_id"] for r in db.execute(
+        """SELECT pi.item_id FROM package_items pi JOIN packages p ON p.id = pi.package_id
+           WHERE p.user_id = ? AND p.shipped_on IS NULL AND p.status = 'preparato'""", (g.user["id"],))}
+    etichette: dict[int, list[str]] = {}
+    for r in db.execute("""SELECT it.item_id, t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id
+                           WHERE t.user_id = ?""", (g.user["id"],)):
+        etichette.setdefault(r["item_id"], []).append(r["name"])
     out = []
     for row in all_rows:
-        if flt == "collection" and row["sold"]:
+        archiviato = bool(row["sold"]) or row["id"] in prenotati
+        if flt == "collection" and archiviato:
             continue
-        if flt == "archive" and not row["sold"]:
+        if flt == "archive" and not archiviato:
             continue
         if terms:
             haystack = " ".join(str(x) for x in (
                 row["name"], row["brand"], row["colour"], row["collection"], row["seller"],
                 row["acquired_on"], row["buyer"], row["sale_date"],
-                row["condition"], row["location"]) if x).casefold()
+                row["condition"], row["location"], *etichette.get(row["id"], ())) if x).casefold()
             if not all(t in haystack for t in terms):
                 continue
         item = _item_out(db, row)
@@ -787,6 +884,7 @@ def delete_item(item_id: int):
     files = [r["filename"] for r in db.execute(
         "SELECT filename FROM photos WHERE item_id = ?", (item_id,))]
     db.execute("DELETE FROM items WHERE id = ?", (item_id,))
+    _drop_unused_tags(db)
     db.commit()
     for filename in files:
         _delete_file(filename)
@@ -873,13 +971,25 @@ def suggestions():
                               (g.user["id"],)).fetchall()
     for f in PACKAGE_SUGGEST:
         ranked[f] = _ranked(pacchi, f)
-    recipients, visti = [], set()
-    for r in pacchi:  # dal più recente
-        key = (r["recipient_name"] or "").strip().casefold()
-        if key and key not in visti:
-            visti.add(key)
-            recipients.append({k: r[k] for k in ("recipient_name", "phone", "email", "address", "locker", "carrier")})
-    return jsonify(default_brand=DEFAULT_BRAND, recipients=recipients, names=names, collections=collections, colours=colours, locations=locations,
+    recipients, per_nome = [], {}
+    for r in pacchi:  # dal più recente: per ogni recapito vale l'ultimo valore non vuoto
+        key = " ".join((r["recipient_name"] or "").split()).casefold()
+        if not key:
+            continue
+        if key not in per_nome:
+            per_nome[key] = {"recipient_name": r["recipient_name"], "packages": 0,
+                             "last_on": r["shipped_on"] or r["created_on"]}
+            recipients.append(per_nome[key])
+        dest = per_nome[key]
+        dest["packages"] += 1
+        for k in ("phone", "email", "address", "locker", "carrier"):
+            if not dest.get(k) and r[k]:
+                dest[k] = r[k]
+    tags = [dict(r) for r in get_db().execute(
+        """SELECT t.id, t.name, t.colour, COUNT(it.item_id) AS count FROM tags t
+           LEFT JOIN item_tags it ON it.tag_id = t.id WHERE t.user_id = ?
+           GROUP BY t.id ORDER BY count DESC, t.name COLLATE NOCASE""", (g.user["id"],))]
+    return jsonify(default_brand=DEFAULT_BRAND, tags=tags, recipients=recipients, names=names, collections=collections, colours=colours, locations=locations,
                    conditions=list(CONDITIONS), ranked=ranked)
 
 
@@ -935,7 +1045,8 @@ def summary():
 PACKAGE_SUGGEST = ("carrier", "recipient_name", "address", "locker", "phone", "email")
 PACKAGE_TEXT = ("name", "carrier", "tracking", "recipient_name", "address", "locker", "phone", "email", "notes")
 PACKAGE_NUM = (("height_cm", "Altezza"), ("width_cm", "Larghezza"), ("depth_cm", "Profondità"), ("weight_g", "Peso"))
-# Stati del pacco, in ordine. I primi due tengono i pezzi prenotati; da «spedito» in poi sono venduti.
+# Stati del pacco, in ordine. In «preparazione» i pezzi restano in collezione (legati al pacco), in «preparato»
+# sono prenotati e in archivio, da «spedito» in poi sono venduti (sempre in archivio).
 PACKAGE_STATUSES = ("preparazione", "preparato", "spedito", "ricevuto", "controllato")
 STATUS_LABELS = {"preparazione": "In preparazione", "preparato": "Preparato", "spedito": "Spedito",
                  "ricevuto": "Ricevuto", "controllato": "Controllato"}
@@ -1064,6 +1175,10 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     voci = data.get("items")
     if not isinstance(voci, list):
         abort(400, description="Elenco dei pezzi non valido.")
+    # Le rettifiche di prezzo (fatte quando il pacco era spedito) restano anche se torna in preparazione.
+    originali = {r["item_id"]: r["original_price"] for r in db.execute(
+        "SELECT item_id, original_price FROM package_items WHERE package_id = ? AND original_price IS NOT NULL",
+        (pid,))}
     db.execute("DELETE FROM package_items WHERE package_id = ?", (pid,))
     for pos, v in enumerate(voci):
         try:
@@ -1077,9 +1192,11 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
             abort(400, description=f"«{item['name']}» è già venduto.")
         altro = db.execute("SELECT package_id FROM package_items WHERE item_id = ?", (item_id,)).fetchone()
         if altro:
-            abort(409, description=f"«{item['name']}» è già prenotato nel pacco n. {altro['package_id']}.")
-        db.execute("INSERT INTO package_items (package_id, item_id, price, position) VALUES (?, ?, ?, ?)",
-                   (pid, item_id, _money(v.get("price")), pos))
+            abort(409, description=f"«{item['name']}» è già nel pacco n. {altro['package_id']}.")
+        prezzo = _money(v.get("price"))
+        originale = originali.get(item_id)
+        db.execute("INSERT INTO package_items (package_id, item_id, price, original_price, position) VALUES (?, ?, ?, ?, ?)",
+                   (pid, item_id, prezzo, None if originale == prezzo else originale, pos))
     return pid
 
 
@@ -1152,7 +1269,11 @@ def ship_package(pid: int):
 @app.post("/api/packages/<int:pid>/status")
 @login_required
 def package_status(pid: int):
-    """Cambia lo stato. La spedizione si conferma con /ship; un pacco spedito non torna in preparazione."""
+    """Cambia lo stato. La spedizione si conferma con /ship.
+
+    Un pacco spedito può tornare in preparazione: la spedizione viene annullata e i pezzi tornano
+    nel pacco, non più venduti (prenotati se lo stato è «preparato»). Pagamenti e note restano.
+    """
     db = get_db()
     row = _fetch_package(db, pid)
     data = request.get_json(silent=True) or {}
@@ -1161,7 +1282,11 @@ def package_status(pid: int):
         abort(400, description="Stato non valido.")
     spedito = row["shipped_on"] is not None
     if nuovo in ("preparazione", "preparato") and spedito:
-        abort(400, description="Il pacco è già spedito: non può tornare in preparazione.")
+        db.execute("""UPDATE items SET sold = 0, sale_price = NULL, sale_date = NULL, buyer = NULL
+                      WHERE id IN (SELECT item_id FROM package_items WHERE package_id = ?)""", (pid,))
+        db.execute("UPDATE packages SET shipped_on = NULL WHERE id = ?", (pid,))
+        _add_package_note(db, pid, f"Spedizione del {_data_txt(row['shipped_on'])} annullata: "
+                                   f"pacco riportato a «{STATUS_LABELS[nuovo]}», pezzi non più venduti.")
     if nuovo not in ("preparazione", "preparato") and not spedito:
         abort(400, description="Prima conferma la spedizione del pacco.")
     quando = _date(data.get("date")) or date.today().isoformat()
@@ -1248,106 +1373,14 @@ def _data_txt(s: str | None) -> str:
         return s
 
 
-def _package_note_text(p: dict) -> str:
-    """Nota di testo con tutto il pacco: stato, destinatario, contenuto e prezzi, pagamenti, note."""
-    righe: list[str] = []
-    add = righe.append
-
-    def sezione(titolo: str) -> None:
-        add("")
-        add(titolo.upper())
-        add("-" * len(titolo))
-
-    def campo(etichetta: str, valore) -> None:
-        if valore not in (None, ""):
-            testo = str(valore).replace("\r\n", "\n").replace("\n", "\n" + " " * 16)
-            add(f"  {etichetta + ':':<14}{testo}")
-
-    titolo = f"PACCO N. {p['id']}" + (f" — {p['name']}" if p["name"] else "")
-    add(titolo)
-    add("=" * len(titolo))
-    add(f"Nota generata il {datetime.now().strftime('%d/%m/%Y alle %H:%M')}")
-
-    sezione("Stato")
-    add(f"  Stato attuale: {STATUS_LABELS.get(p['status'], p['status'])}")
-    date_stato = {"preparazione": p["created_on"], "spedito": p["shipped_on"],
-                  "ricevuto": p["received_on"], "controllato": p["checked_on"]}
-    attuale = PACKAGE_STATUSES.index(p["status"]) if p["status"] in PACKAGE_STATUSES else 0
-    for i, s in enumerate(PACKAGE_STATUSES):
-        segno = "[x]" if i <= attuale else "[ ]"
-        quando = date_stato.get(s)
-        add(f"  {segno} {STATUS_LABELS[s]:<16}{_data_txt(quando) if quando and i <= attuale else ''}".rstrip())
-
-    sezione("Destinatario")
-    campo("Nome", p["recipient_name"])
-    campo("Cellulare", p["phone"])
-    campo("Email", p["email"])
-    campo("Indirizzo", p["address"])
-    campo("Locker", p["locker"])
-    if not any(p[k] for k in ("recipient_name", "phone", "email", "address", "locker")):
-        add("  Non indicato")
-
-    sezione("Spedizione")
-    campo("Vettore", p["carrier"])
-    campo("Tracking", p["tracking"])
-    dim = [p["height_cm"], p["width_cm"], p["depth_cm"]]
-    if any(x is not None for x in dim):
-        campo("Misure", " × ".join("–" if x is None else f"{x:g}" for x in dim) + " cm")
-    if p["weight_g"] is not None:
-        campo("Peso", f"{p['weight_g'] / 1000:g} kg" if p["weight_g"] >= 1000 else f"{p['weight_g']:g} g")
-    campo("Note", p["notes"])
-    if not any(p[k] is not None and p[k] != "" for k in ("carrier", "tracking", "height_cm", "width_cm",
-                                                         "depth_cm", "weight_g", "notes")):
-        add("  Non indicata")
-
-    sezione(f"Contenuto ({len(p['items'])} {'pezzo' if len(p['items']) == 1 else 'pezzi'})")
-    if not p["items"]:
-        add("  Nessun pezzo")
-    larghezza = max([len(i["name"]) for i in p["items"]] + [10])
-    larghezza = min(larghezza, 40)
-    for n, i in enumerate(p["items"], 1):
-        nome = i["name"] if len(i["name"]) <= larghezza else i["name"][:larghezza - 1] + "…"
-        add(f"  {n:>2}. {nome:<{larghezza}}  {_euro_txt(i['price']) if i['price'] is not None else 'senza prezzo':>14}")
-        dettagli = " · ".join(x for x in (i["brand"], i["collection"], i["colour"]) if x)
-        if dettagli:
-            add(f"      {dettagli}")
-        if i["original_price"] is not None:
-            add(f"      Prezzo rettificato (era {_euro_txt(i['original_price'])})")
-    add(f"  {'':>2}  {'TOTALE':<{larghezza}}  {_euro_txt(p['total']):>14}")
-
-    sezione("Pagamenti")
-    if not p["payments"]:
-        add("  Nessun pagamento registrato")
-    for pay in p["payments"]:
-        riga = f"  {_data_txt(pay['date'])}  {pay['kind'].capitalize():<8} {_euro_txt(pay['amount']):>14}"
-        add(riga + (f"  {pay['note']}" if pay["note"] else ""))
-    add("")
-    add(f"  {'Totale pacco:':<16}{_euro_txt(p['total']):>14}")
-    add(f"  {'Pagato:':<16}{_euro_txt(p['paid']):>14}")
-    if p["remaining"] > 0:
-        add(f"  {'Da pagare:':<16}{_euro_txt(p['remaining']):>14}")
-    elif p["remaining"] < 0:
-        add(f"  {'Pagato in più:':<16}{_euro_txt(-p['remaining']):>14}")
-    else:
-        add(f"  {'Da pagare:':<16}{_euro_txt(0):>14}  (saldato)")
-
-    if p["log"]:
-        sezione("Note")
-        for n in reversed(p["log"]):  # dalla più vecchia
-            testo = n["text"].replace("\r\n", "\n").replace("\n", "\n" + " " * 4)
-            add(f"  {_data_txt(n['created_at'])}")
-            add(f"    {testo}")
-    return "\n".join(righe) + "\n"
-
-
 @app.get("/api/packages/<int:pid>/nota")
 @login_required
 def package_note_download(pid: int):
     db = get_db()
     p = _package_out(db, _fetch_package(db, pid))
-    buf = io.BytesIO(_package_note_text(p).encode("utf-8"))
-    return send_file(buf, mimetype="text/plain; charset=utf-8", as_attachment=True,
-                     download_name=f"pacco-{pid}-{date.today().isoformat()}.txt")
+    pdf = package_pdf(p, UPLOAD_DIR, PACKAGE_STATUSES, STATUS_LABELS)
+    return send_file(io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
+                     download_name=f"pacco-{pid}-{date.today().isoformat()}.pdf")
 
 
 # ---------- backup (ZIP: dati in backup.json, foto in foto/) ----------
@@ -1382,6 +1415,7 @@ def backup_download():
                     zf.write(src, f"foto/{p['filename']}")
                     foto.append(f"foto/{p['filename']}")
             item["foto"] = foto
+            item["etichette"] = [t["name"] for t in _item_tags(db, row["id"])]
             pezzi.append(item)
         pacchi = []
         for r in db.execute("SELECT * FROM packages WHERE user_id = ? ORDER BY id", (g.user["id"],)):
@@ -1399,7 +1433,9 @@ def backup_download():
         manifest = {"versione": BACKUP_VERSION,
                     "creato": datetime.now().isoformat(timespec="seconds"),
                     "pezzi": pezzi,
-                    "pacchi": pacchi}
+                    "pacchi": pacchi,
+                    "etichette": [dict(r) for r in db.execute(
+                        "SELECT name, colour FROM tags WHERE user_id = ? ORDER BY id", (g.user["id"],))]}
         zf.writestr("backup.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     buf.seek(0)
     return send_file(buf, mimetype="application/zip", as_attachment=True,
@@ -1458,6 +1494,12 @@ def backup_restore():
         foto_salvate: list[str] = []
         nuovi_id: dict = {}  # id nel backup -> id nuovo
         try:
+            # Etichette con i loro colori (un'etichetta già presente mantiene il suo).
+            for t in manifest.get("etichette") or []:
+                if isinstance(t, dict):
+                    nome = _tag_name(t.get("name"))
+                    if nome:
+                        _tag_id(db, g.user["id"], nome, _text(t.get("colour")))
             for p in pezzi:
                 if not isinstance(p, dict):
                     abort(400, description="Backup non valido: voce di pezzo malformata.")
@@ -1501,6 +1543,9 @@ def backup_restore():
                     if text:
                         db.execute("INSERT INTO notes (item_id, text, created_at) VALUES (?, ?, COALESCE(?, datetime('now', 'localtime')))",
                                    (item_id, text[:2000], _text(n.get("created_at"))))
+                etichette_pezzo = p.get("etichette")
+                if isinstance(etichette_pezzo, list):
+                    _set_item_tags(db, item_id, [e for e in etichette_pezzo if isinstance(e, str)])
                 for position, nome_foto in enumerate(p.get("foto") or []):
                     # Solo i file dichiarati nel manifest e presenti nello ZIP; ogni foto viene ricodificata.
                     if nome_foto not in membri or not str(nome_foto).startswith("foto/"):

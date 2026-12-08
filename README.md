@@ -5,7 +5,7 @@ Backend in **Flask** + **SQLite**, interfaccia mobile-first in italiano.
 
 ## Funzioni
 
-- **Collezione / Archivio**: i pezzi in collezione e quelli venduti (archiviati).
+- **Collezione / Archivio**: i pezzi in collezione e quelli archiviati (venduti, o prenotati in un pacco «Preparato»).
 - **Ricerca** su nome, colore, collezione, venditore, acquirente e date.
 - **Nuovo pezzo / modifica**: nome, colore, collezione, data e prezzo d'acquisto, venditore, stima (prezzo e data, di default oggi), vendita (prezzo, data, acquirente).
 - **Foto**: "Scatta foto" apre la fotocamera del telefono; "Dalla galleria" sceglie immagini esistenti. Più foto per pezzo. Le foto vengono ridimensionate sul telefono e di nuovo sul server (massimo 1600 px, JPEG).
@@ -15,13 +15,16 @@ Backend in **Flask** + **SQLite**, interfaccia mobile-first in italiano.
 - **Backup**: nel Riepilogo, "Scarica backup (ZIP)" esporta tutti i tuoi pezzi con stime, note e foto. "Ripristina da ZIP" aggiunge i pezzi di un backup a quelli esistenti (non cancella nulla).
 - **Suggerimenti**: nomi, colori e collezioni già usati; digitando un nome noto vengono compilati collezione e colore se vuoti.
 - **Storico delle stime**: ogni cambio di prezzo o data aggiunge una voce.
-- **Pacchi**: ogni pacco può avere un **nome** e segue gli stati *In preparazione → Preparato → Spedito → Ricevuto → Controllato* (la spedizione segna i pezzi come venduti e non si torna indietro). Dopo la spedizione si possono **rettificare i prezzi** (es. arrivo danneggiato): la vendita si aggiorna, il prezzo originale resta visibile e la rettifica viene annotata. Ogni pacco ha **note** con data e ora, **pagamenti** (data, importo, tipo acconto/saldo, nota) con il calcolo di quanto resta da pagare, e il pulsante **Scarica nota** che produce un file di testo con contenuto, prezzi, stato, pagamenti e note.
+- **Etichette**: a ogni pezzo puoi dare zero, una o più etichette scelte da te (Invio o virgola per aggiungerle, con suggerimenti di quelle già usate). Ogni etichetta ha un colore diverso, assegnato automaticamente, e compare in fondo alla foto nelle schede e nel dettaglio. In Collezione e in Archivio il filtro **Etichette** permette di sceglierne una o più, mostrando i pezzi che ne hanno *almeno una* oppure *tutte*. La ricerca trova anche le etichette; quelle non più usate spariscono da sole.
+- **Destinatari**: nel modulo del pacco, «Scegli dall'elenco» mostra tutti i destinatari già usati (con ricerca, numero di pacchi e data dell'ultimo) e sceglierne uno compila nome e recapiti.
+- **Pacchi**: ogni pacco può avere un **nome** e segue gli stati *In preparazione → Preparato → Spedito → Ricevuto → Controllato* (con il pacco «In preparazione» i pezzi restano in collezione; da «Preparato» sono **prenotati** e passano in **archivio**; dalla spedizione sono **venduti**; riportando un pacco spedito in preparazione la spedizione si annulla). Dopo la spedizione si possono **rettificare i prezzi** (es. arrivo danneggiato): la vendita si aggiorna, il prezzo originale resta visibile e la rettifica viene annotata. Ogni pacco ha **note** con data e ora, **pagamenti** (data, importo, tipo acconto/saldo, nota) con il calcolo di quanto resta da pagare, e il pulsante **Scarica nota (PDF)** che produce un PDF con stato, destinatario, spedizione, pezzi con foto e prezzi, pagamenti (solo date e importi), totale e quanto resta da pagare, e note.
 - **Riepilogo**: valore stimato, costo della collezione, incassi, margine sui venduti, i pezzi più preziosi e il totale per collezione.
 
 ## Struttura
 
 ```
 app.py              backend Flask: API REST, SQLite, gestione foto
+nota_pdf.py         nota del pacco in PDF (reportlab)
 run.sh            script di avvio (permessi, venv, server waitress)
 serve.py            server di produzione waitress (usato da run.sh)
 manage.py           gestione profili da riga di comando
@@ -128,12 +131,12 @@ python manage.py adotta mario        # assegna a un profilo i pezzi creati prima
 | GET/POST | `/api/packages` | Elenco / creazione dei pacchi (prenotazioni) |
 | GET/PUT/DELETE | `/api/packages/<id>` | Dettaglio, modifica, eliminazione di un pacco non spedito |
 | POST | `/api/packages/<id>/ship` | Conferma la spedizione: i pezzi diventano venduti al prezzo del pacco |
-| POST | `/api/packages/<id>/status` | Cambia stato (`{status, date}`): preparazione, preparato, ricevuto, controllato |
+| POST | `/api/packages/<id>/status` | Cambia stato (`{status, date}`): preparazione, preparato, ricevuto, controllato; da spedito a preparazione annulla la spedizione |
 | POST | `/api/packages/<id>/payments` | Registra un pagamento (`{date, amount, kind: acconto\|saldo, note}`) |
 | DELETE | `/api/package-payments/<id>` | Elimina un pagamento |
 | POST | `/api/packages/<id>/notes` | Aggiunge una nota al pacco (`{text}`) |
 | DELETE | `/api/package-notes/<id>` | Elimina una nota del pacco |
-| GET | `/api/packages/<id>/nota` | Scarica la nota del pacco (testo) |
+| GET | `/api/packages/<id>/nota` | Scarica la nota del pacco (PDF) |
 | POST | `/api/register` | Registrazione (profilo disabilitato) |
 | POST | `/api/login` | Accesso (`ricordami` per il cookie persistente) |
 | POST | `/api/logout` | Chiude la sessione |

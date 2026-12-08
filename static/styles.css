@@ -931,3 +931,71 @@ body.no-scroll { overflow: hidden; }
 @media (max-width: 480px) {
   .form-bar #scarica-nota { flex: 1; min-width: 0; text-align: center; }
 }
+
+/* ---------- etichette dei pezzi ---------- */
+.tag {
+  --tag: #7e6d5f;
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  padding: 3px 9px; border-radius: 999px; background: var(--tag); color: #fff;
+  font-size: .72rem; font-weight: 700; line-height: 1.3; letter-spacing: .01em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .25);
+}
+.tag-more { background: rgba(0, 0, 0, .55); }
+/* in fondo alla foto delle schede, con il conteggio foto a destra */
+.card-bottom {
+  position: absolute; left: 8px; right: 8px; bottom: 8px;
+  display: flex; align-items: flex-end; gap: 6px; pointer-events: none;
+}
+.card-tags { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; align-content: flex-end; gap: 4px; }
+.card-tags .tag { flex: 0 1 auto; min-width: 0; }
+.card-bottom .count { position: static; flex: none; }
+/* in fondo alla foto del dettaglio */
+.hero-wrap { position: relative; }
+.hero-tags {
+  position: absolute; left: 12px; right: 12px; bottom: 18px; display: flex; flex-wrap: wrap; gap: 6px;
+  pointer-events: none;
+}
+.hero-tags .tag { font-size: .8rem; padding: 4px 11px; }
+.gallery-count + .hero-tags, .hero-wrap:has(.gallery-count) .hero-tags { bottom: 40px; }
+/* editor nel modulo */
+.tag-editor {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; min-height: 50px;
+  border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); cursor: text;
+}
+.tag-editor:focus-within { border-color: var(--brand-2); box-shadow: 0 0 0 4px rgba(184, 100, 63, .16); }
+.tag-chips { display: contents; }
+.tag-edit { padding-right: 3px; font-size: .82rem; }
+.tag-edit button {
+  width: 20px; height: 20px; border-radius: 50%; border: 0; display: grid; place-items: center;
+  background: rgba(255, 255, 255, .25); color: #fff; font: inherit; font-size: .9rem; line-height: 1; cursor: pointer;
+}
+.tag-edit button:hover { background: rgba(255, 255, 255, .45); }
+.tag-nuova { --tag: var(--surface); color: var(--ink); border: 1px dashed var(--muted); box-shadow: none; }
+.tag-nuova button { background: var(--bg-2); color: var(--muted); }
+.tag-input-wrap { position: relative; flex: 1; min-width: 160px; }
+.tag-input-wrap input {
+  width: 100%; border: 0; background: transparent; padding: 6px 4px; font: inherit; font-size: 16px;
+  color: var(--ink); outline: none; box-shadow: none;
+}
+.tag-input-wrap input:focus { box-shadow: none; }
+.tag-input-wrap .combo-list { min-width: 220px; }
+/* filtro per etichette */
+.tag-modo { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+.chip-tag { --tag: #7e6d5f; }
+.pallino-tag { width: 10px; height: 10px; border-radius: 50%; background: var(--tag); flex: none; }
+.chip-tag.on { background: var(--tag); border-color: var(--tag); color: #fff; }
+.chip-tag.on .pallino-tag { background: #fff; }
+
+/* elenco dei destinatari */
+.dest-lista button {
+  width: 100%; display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--ink); font: inherit; text-align: left; cursor: pointer;
+}
+.dest-lista button:hover, .dest-lista button:focus-visible { border-color: var(--brand-2); background: color-mix(in srgb, var(--brand-2) 8%, var(--surface)); }
+.dest-iniziale {
+  width: 38px; height: 38px; border-radius: 50%; flex: none; display: grid; place-items: center;
+  background: linear-gradient(135deg, var(--brand), var(--gold)); color: #fff; font-family: var(--serif); font-weight: 700;
+}
+.dest-riga { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dest-meta { flex: none; text-align: right; line-height: 1.35; }

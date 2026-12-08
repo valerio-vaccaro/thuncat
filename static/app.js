@@ -49,6 +49,9 @@ const state = {
   colore: null,         // filtro rapido per colore (null = tutti, '' = senza colore)
   nome: null,           // filtro rapido per nome (null = tutti)
   brand: null,          // filtro rapido per brand (null = tutti)
+  tags: [],             // filtro per etichette: nomi in minuscolo (vuoto = nessun filtro)
+  tagModo: 'any',       // 'any' = almeno una delle etichette scelte, 'all' = tutte
+  tagsModulo: [],       // etichette del pezzo nel modulo di modifica
   pannello: null,       // pannello filtri aperto: 'brand' | 'coll' | 'colore' | 'nome' | null
   ultimaLista: null,    // hash della vista elenco da cui si è aperto un pezzo
   scrollLista: null,    // { hash, y }: posizione di scorrimento da ripristinare al ritorno
@@ -60,8 +63,9 @@ const state = {
 };
 
 // I filtri dell'elenco restano salvati per la sessione del browser.
-const CHIAVI_FILTRI = ['q', 'brand', 'coll', 'colore', 'nome'];
+const CHIAVI_FILTRI = ['q', 'brand', 'coll', 'colore', 'nome', 'tags', 'tagModo'];
 try { Object.assign(state, JSON.parse(sessionStorage.getItem('filtri') || '{}')); } catch { /* ignora */ }
+if (!Array.isArray(state.tags)) state.tags = [];
 const salvaFiltri = () => {
   try { sessionStorage.setItem('filtri', JSON.stringify(Object.fromEntries(CHIAVI_FILTRI.map(k => [k, state[k]])))); } catch { /* ignora */ }
 };
@@ -70,6 +74,13 @@ function revokePreviews() {
   state.previewUrls.forEach(URL.revokeObjectURL);
   state.previewUrls = [];
 }
+
+/* ---------- etichette ---------- */
+const chiaveTag = nome => nome.trim().toLocaleLowerCase('it');
+const tagHtml = (t, extra = '') => `<span class="tag" style="--tag:${esc(t.colour)}"${extra}>${esc(t.name)}</span>`;
+// Etichette in fondo alla foto: le prime `max`, poi «+N».
+const tagsFoto = (tags, max = 4) => !tags?.length ? '' : tags.slice(0, max).map(t => tagHtml(t)).join('')
+  + (tags.length > max ? `<span class="tag tag-more" title="${esc(tags.slice(max).map(t => t.name).join(', '))}">+${tags.length - max}</span>` : '');
 
 /* ---------- avvisi ---------- */
 function toast(msg, tipo = 'ok') {
@@ -144,7 +155,7 @@ let cercaTimer;
 
 async function lista(filtro) {
   const titolo = filtro === 'archive' ? 'Archivio' : 'Collezione';
-  const sottotitolo = filtro === 'archive' ? 'Pezzi venduti' : 'Pezzi in collezione';
+  const sottotitolo = filtro === 'archive' ? 'Pezzi venduti e prenotati' : 'Pezzi in collezione';
   render(`
     <header class="page-head">
       <div>
@@ -175,9 +186,10 @@ async function lista(filtro) {
   $('#filtri-bar').addEventListener('click', e => {
     const x = e.target.closest('[data-togli]');
     if (x) {
-      state[x.dataset.togli] = null;
+      if (x.dataset.togli === 'tags') state.tags = []; else state[x.dataset.togli] = null;
     } else if (e.target.closest('[data-azzera]')) {
       state.brand = state.coll = state.colore = state.nome = null;
+      state.tags = [];
       state.pannello = null;
     } else {
       const b = e.target.closest('[data-apri]');
@@ -188,6 +200,17 @@ async function lista(filtro) {
     mostraLista(filtro);
   });
   $('#filtro-pannello').addEventListener('click', e => {
+    // Etichette: selezione multipla, il pannello resta aperto.
+    const t = e.target.closest('[data-tag]');
+    const modo = e.target.closest('[data-modo]');
+    if (t || modo) {
+      if (modo) state.tagModo = modo.dataset.modo;
+      else if (t.dataset.tag === '*') state.tags = [];
+      else state.tags = state.tags.includes(t.dataset.tag) ? state.tags.filter(x => x !== t.dataset.tag) : [...state.tags, t.dataset.tag];
+      salvaFiltri();
+      mostraLista(filtro);
+      return;
+    }
     const b = e.target.closest('[data-val]');
     if (!b) return;
     state[state.pannello] = b.dataset.val === '*' ? null : b.dataset.val;
@@ -327,8 +350,30 @@ function suggerimentiRicerca(filtro) {
 function mostraLista(filtro) {
   const griglia = $('#griglia');
   if (!griglia) return;
-  const passa = (it, salta) => Object.entries(FILTRI_RAPIDI)
+  const passaTag = it => {
+    if (!state.tags.length) return true;
+    const suoi = new Set((it.tags || []).map(t => chiaveTag(t.name)));
+    return state.tagModo === 'all' ? state.tags.every(k => suoi.has(k)) : state.tags.some(k => suoi.has(k));
+  };
+  const passa = (it, salta) => (salta === 'tags' || passaTag(it)) && Object.entries(FILTRI_RAPIDI)
     .every(([k, f]) => k === salta || state[k] == null || f.chiave(it) === state[k]);
+
+  // Etichette presenti nei pezzi (con gli altri filtri applicati), dalla più usata.
+  const vociTag = new Map();  // chiave -> { name, colour, n }
+  for (const it of ultimiPezzi.filter(x => passa(x, 'tags'))) {
+    for (const t of it.tags || []) {
+      const v = vociTag.get(chiaveTag(t.name)) || { name: t.name, colour: t.colour, n: 0 };
+      v.n++;
+      vociTag.set(chiaveTag(t.name), v);
+    }
+  }
+  for (const k of state.tags) {  // una scelta resta visibile anche se ora non ha pezzi
+    if (!vociTag.has(k)) {
+      const nota = state.suggestions?.tags?.find(t => chiaveTag(t.name) === k);
+      vociTag.set(k, { name: nota?.name ?? k, colour: nota?.colour ?? '#7e6d5f', n: 0 });
+    }
+  }
+  const tagOrdinati = [...vociTag].sort(([a, va], [b, vb]) => vb.n - va.n || a.localeCompare(b, 'it'));
 
   // Barra: un bottone per filtro; se attivo mostra il valore scelto e la ✕ per toglierlo.
   const voci = {};
@@ -336,7 +381,17 @@ function mostraLista(filtro) {
     voci[k] = vociFiltro(ultimiPezzi.filter(it => passa(it, k)), f, state[k]);  // conta sugli altri filtri
   }
   const attivi = Object.keys(FILTRI_RAPIDI).filter(k => state[k] != null);
-  $('#filtri-bar').innerHTML = Object.entries(FILTRI_RAPIDI).map(([k, f]) => {
+  if (state.tags.length) attivi.push('tags');
+  const apertoTag = state.pannello === 'tags';
+  const bottoneTag = !state.tags.length
+    ? (vociTag.size ? `<button type="button" class="filtro-btn ${apertoTag ? 'aperto' : ''}" data-apri="tags" aria-expanded="${apertoTag}">
+        Etichette <span class="caret" aria-hidden="true">▾</span></button>` : '')
+    : `<span class="filtro-btn attivo ${apertoTag ? 'aperto' : ''}">
+      <button type="button" data-apri="tags" aria-expanded="${apertoTag}"><span class="muted-on">Etichette${state.tags.length > 1 ? (state.tagModo === 'all' ? ' (tutte)' : ' (almeno una)') : ''}:</span>
+        ${state.tags.map(k => esc(vociTag.get(k)?.name ?? k)).join(', ')}</button>
+      <button type="button" class="togli" data-togli="tags" aria-label="Togli filtro etichette">✕</button>
+    </span>`;
+  $('#filtri-bar').innerHTML = bottoneTag + Object.entries(FILTRI_RAPIDI).map(([k, f]) => {
     const aperto = state.pannello === k;
     if (state[k] == null) {
       return `<button type="button" class="filtro-btn ${aperto ? 'aperto' : ''}" data-apri="${k}" aria-expanded="${aperto}">
@@ -355,6 +410,25 @@ function mostraLista(filtro) {
   if (!k) {
     pannello.hidden = true;
     pannello.innerHTML = '';
+  } else if (k === 'tags') {
+    let ord = 0;
+    const totale = ultimiPezzi.filter(it => passa(it, 'tags')).length;
+    pannello.hidden = false;
+    pannello.innerHTML = `
+      ${vociTag.size > 10 ? '<input type="search" class="pannello-cerca" placeholder="Cerca etichetta…" autocomplete="off" aria-label="Cerca etichetta">' : ''}
+      <div class="tag-modo" role="group" aria-label="Come combinare le etichette scelte">
+        <span class="muted small">Mostra i pezzi con</span>
+        <button type="button" class="chip ${state.tagModo !== 'all' ? 'on' : ''}" data-modo="any" aria-pressed="${state.tagModo !== 'all'}">almeno una</button>
+        <button type="button" class="chip ${state.tagModo === 'all' ? 'on' : ''}" data-modo="all" aria-pressed="${state.tagModo === 'all'}">tutte</button>
+        <span class="muted small">le etichette scelte</span>
+      </div>
+      <div class="chips-wrap" role="group" aria-label="Filtra per etichette">
+        <button type="button" class="chip ${state.tags.length ? '' : 'on'}" data-tag="*" data-val="*" data-ord="${ord++}" data-label="" aria-pressed="${!state.tags.length}">Tutte le etichette <span class="n">${totale}</span></button>
+        ${tagOrdinati.map(([c, v]) => {
+          const on = state.tags.includes(c);
+          return `<button type="button" class="chip chip-tag ${on ? 'on' : ''}" style="--tag:${esc(v.colour)}" data-tag="${esc(c)}" data-val="${esc(c)}" data-ord="${ord++}" data-label="${esc(c)}" aria-pressed="${on}"><span class="pallino-tag" aria-hidden="true"></span>${esc(v.name)} <span class="n">${v.n}</span></button>`;
+        }).join('')}
+      </div>`;
   } else {
     const f = FILTRI_RAPIDI[k];
     const totale = ultimiPezzi.filter(it => passa(it, k)).length;
@@ -393,7 +467,10 @@ function cardPezzo(it) {
       ${img}
       ${it.sold ? '<span class="ribbon">Venduto</span>' : it.reserved ? '<span class="ribbon reserved">Prenotato</span>' : ''}
       ${it.article_count > 1 ? `<span class="copies-badge" title="Pezzi di questo articolo">×${it.article_count}</span>` : ''}
-      ${it.photos.length > 1 ? `<span class="count">${it.photos.length} foto</span>` : ''}
+      ${it.tags?.length || it.photos.length > 1 ? `<div class="card-bottom">
+        <div class="card-tags">${tagsFoto(it.tags, 3)}</div>
+        ${it.photos.length > 1 ? `<span class="count">${it.photos.length} foto</span>` : ''}
+      </div>` : ''}
     </div>
     <div class="card-body">
       <h3>${esc(it.name)}</h3>
@@ -406,6 +483,8 @@ function cardPezzo(it) {
 }
 
 /* ---------- dettaglio ---------- */
+const nomePaccoPezzo = pk => pk.name ? `pacco «${esc(pk.name)}»` : `pacco n. ${pk.id}`;
+
 async function dettaglio(id) {
   const it = await api(`/api/items/${id}`);
   const galleria = it.photos.length
@@ -458,7 +537,7 @@ async function dettaglio(id) {
       </dl>
     </section>` : '';
 
-  const indietro = state.ultimaLista || (it.sold ? '#/pezzi/archivio' : '#/pezzi/collezione');
+  const indietro = state.ultimaLista || (it.sold || it.reserved ? '#/pezzi/archivio' : '#/pezzi/collezione');
   render(`
     <a class="btn soft small back-btn" href="${esc(indietro)}">← Indietro</a>
     <div class="detail-top">
@@ -466,9 +545,12 @@ async function dettaglio(id) {
         <p class="eyebrow">${[it.brand, it.collection || 'Senza collezione'].filter(Boolean).map(esc).join(' · ')}</p>
         <h1>${esc(it.name)}</h1>
       </div>
-      <span class="badge ${it.sold ? 'sold' : it.reserved ? 'reserved' : ''}">${it.sold ? 'Archiviato · venduto' : it.reserved ? 'Prenotato' : 'In collezione'}</span>
+      <span class="badge ${it.sold ? 'sold' : it.reserved ? 'reserved' : ''}">${it.sold ? 'Archiviato · venduto' : it.reserved ? 'Archiviato · prenotato' : 'In collezione'}</span>
     </div>
-    ${galleria}
+    <div class="hero-wrap">
+      ${galleria}
+      ${it.tags.length ? `<div class="hero-tags">${it.tags.map(t => tagHtml(t)).join('')}</div>` : ''}
+    </div>
     <div class="stack" style="margin-top:18px">
       ${copiesHtml}
       <section class="panel">
@@ -495,8 +577,13 @@ async function dettaglio(id) {
       ${it.reserved ? `
       <section class="panel panel-reserved">
         <h2>Prenotato</h2>
-        <p>È nel <a href="#/pacco/${it.package.id}"><strong>pacco n. ${it.package.id}</strong></a>, non ancora spedito${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
-        <p class="hint">Diventa venduto quando confermi la spedizione del pacco.</p>
+        <p>È nel <a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>, preparato e non ancora spedito${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
+        <p class="hint">Per questo è in archivio. Diventa venduto quando confermi la spedizione del pacco.</p>
+      </section>` : !it.sold && it.package ? `
+      <section class="panel">
+        <h2>In un pacco</h2>
+        <p>È nel <a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>, in preparazione${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
+        <p class="hint">Resta in collezione finché il pacco non è «Preparato»: da lì diventa prenotato e passa in archivio.</p>
       </section>` : it.sold && it.package ? `
       <p class="hint">Venduto con il <a href="#/pacco/${it.package.id}">pacco n. ${it.package.id}</a>.</p>` : ''}
       <section class="panel">
@@ -513,7 +600,7 @@ async function dettaglio(id) {
       </section>
       <div class="actions">
         <a class="btn primary" href="#/modifica/${it.id}">Modifica</a>
-        ${!it.sold && !it.reserved ? `<a class="btn soft" href="#/pacco/nuovo?pezzo=${it.id}">Prenota</a>` : ''}
+        ${!it.sold && !it.package ? `<a class="btn soft" href="#/pacco/nuovo?pezzo=${it.id}">Prenota</a>` : ''}
         <button class="btn danger" id="elimina" type="button">Elimina</button>
       </div>
     </div>`);
@@ -574,6 +661,7 @@ async function moduloPezzo(id) {
   state.suggestions = sugg;
   state.conditions = sugg.conditions;
   state.existingPhotos = it ? [...it.photos] : [];
+  state.tagsModulo = it ? it.tags.map(t => t.name) : [];
   state.removedPhotoIds = [];
   state.pendingPhotos = [];
 
@@ -622,6 +710,20 @@ async function moduloPezzo(id) {
           </label>
         </div>
         <p id="copie-hint" class="hint"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Etichette</h2>
+        <input type="hidden" name="tags_present" value="1">
+        <div class="tag-editor" id="tag-editor">
+          <span id="tag-chips" class="tag-chips"></span>
+          <span class="tag-input-wrap">
+            <input id="tag-input" type="text" autocomplete="off" maxlength="40" placeholder="Aggiungi etichetta…"
+              role="combobox" aria-autocomplete="list" aria-controls="tag-sugg" aria-expanded="false" aria-label="Nuova etichetta">
+            <ul id="tag-sugg" class="combo-list" role="listbox" hidden></ul>
+          </span>
+        </div>
+        <p class="hint">Scrivi un'etichetta e premi Invio (o la virgola). Quelle già usate vengono suggerite; ogni etichetta ha il suo colore.</p>
       </section>
 
       <section class="panel">
@@ -711,6 +813,86 @@ async function moduloPezzo(id) {
 
   renderFoto();
   bindModulo(id);
+  bindEtichette();
+}
+
+// Editor delle etichette del pezzo: chip con ×, campo con suggerimenti delle etichette già usate.
+function coloreTag(nome) {
+  return state.suggestions?.tags?.find(t => chiaveTag(t.name) === chiaveTag(nome))?.colour ?? null;
+}
+function renderEtichette() {
+  $('#tag-chips').innerHTML = state.tagsModulo.map((nome, i) => {
+    const colore = coloreTag(nome);
+    return `<span class="tag tag-edit ${colore ? '' : 'tag-nuova'}" ${colore ? `style="--tag:${esc(colore)}"` : 'title="Etichetta nuova: il colore viene assegnato al salvataggio"'}>
+      ${esc(nome)}<button type="button" data-togli-tag="${i}" aria-label="Togli l'etichetta ${esc(nome)}">×</button></span>`;
+  }).join('');
+}
+function aggiungiEtichetta(testo) {
+  const nome = testo.replace(/,/g, ' ').split(/\s+/).filter(Boolean).join(' ').slice(0, 40);
+  if (!nome) return false;
+  if (state.tagsModulo.some(t => chiaveTag(t) === chiaveTag(nome))) return false;
+  // Un'etichetta già esistente mantiene la sua grafia.
+  const nota = state.suggestions?.tags?.find(t => chiaveTag(t.name) === chiaveTag(nome));
+  state.tagsModulo.push(nota?.name ?? nome);
+  renderEtichette();
+  return true;
+}
+function bindEtichette() {
+  const input = $('#tag-input'), list = $('#tag-sugg');
+  let items = [], active = -1;
+  renderEtichette();
+  const chiudi = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); };
+  const mostra = () => {
+    const q = chiaveTag(input.value);
+    const gia = new Set(state.tagsModulo.map(chiaveTag));
+    items = (state.suggestions?.tags ?? [])
+      .filter(t => !gia.has(chiaveTag(t.name)) && (!q || chiaveTag(t.name).includes(q)))
+      .sort((a, b) => (q ? pertinenza(a.name, q) - pertinenza(b.name, q) : 0) || b.count - a.count)
+      .slice(0, COMBO_MAX);
+    active = -1;
+    list.innerHTML = items.map((t, i) => `<li role="option" data-i="${i}"><span>${tagHtml(t)}</span><span class="cnt">×${t.count}</span></li>`).join('');
+    list.hidden = !items.length;
+    input.setAttribute('aria-expanded', String(!list.hidden));
+  };
+  const scegli = i => { if (items[i]) { aggiungiEtichetta(items[i].name); input.value = ''; mostra(); } };
+  input.addEventListener('focus', mostra);
+  input.addEventListener('input', () => {
+    if (input.value.includes(',')) {  // la virgola chiude l'etichetta
+      const parti = input.value.split(',');
+      parti.slice(0, -1).forEach(aggiungiEtichetta);
+      input.value = parti.at(-1);
+    }
+    mostra();
+  });
+  input.addEventListener('blur', () => { chiudi(); if (input.value.trim()) { aggiungiEtichetta(input.value); input.value = ''; } });
+  input.addEventListener('keydown', e => {
+    const evidenzia = () => list.querySelectorAll('li').forEach((li, i) => li.classList.toggle('active', i === active));
+    if (e.key === 'ArrowDown' && !list.hidden) { e.preventDefault(); active = Math.min(active + 1, items.length - 1); evidenzia(); }
+    else if (e.key === 'ArrowUp' && !list.hidden) { e.preventDefault(); active = Math.max(active - 1, 0); evidenzia(); }
+    else if (e.key === 'Enter') {
+      e.preventDefault();  // non invia il modulo
+      if (active >= 0) scegli(active);
+      else if (aggiungiEtichetta(input.value) || input.value.trim()) { input.value = ''; mostra(); }
+    } else if (e.key === 'Backspace' && !input.value && state.tagsModulo.length) {
+      state.tagsModulo.pop();
+      renderEtichette();
+      mostra();
+    } else if (e.key === 'Escape') chiudi();
+  });
+  list.addEventListener('mousedown', e => {
+    const li = e.target.closest('li[data-i]');
+    if (!li) return;
+    e.preventDefault();
+    scegli(Number(li.dataset.i));
+  });
+  $('#tag-chips').addEventListener('click', e => {
+    const b = e.target.closest('[data-togli-tag]');
+    if (!b) return;
+    state.tagsModulo.splice(Number(b.dataset.togliTag), 1);
+    renderEtichette();
+  });
+  // Toccando lo spazio vuoto dell'editor si scrive una nuova etichetta.
+  $('#tag-editor').addEventListener('click', e => { if (e.target.id === 'tag-editor') input.focus(); });
 }
 
 /* Campo con suggerimenti ordinati per frequenza (dal più usato al meno usato).
@@ -958,6 +1140,9 @@ function bindModulo(id) {
       if (el.type === 'checkbox') { if (el.checked) fd.append(el.name, '1'); }
       else fd.append(el.name, el.value);
     }
+    const daAggiungere = $('#tag-input')?.value.trim();
+    if (daAggiungere) { aggiungiEtichetta(daAggiungere); $('#tag-input').value = ''; }
+    state.tagsModulo.forEach(t => fd.append('tags', t));
     state.pendingPhotos.forEach(blob => fd.append('photos', blob, 'foto.jpg'));
     state.removedPhotoIds.forEach(pid => fd.append('rimuovi_foto', pid));
 
@@ -1295,8 +1480,8 @@ async function salvaRiga(tr) {
 }
 
 /* ---------- prenotazioni: pacchi con più pezzi ---------- */
-// Un pacco non spedito tiene i suoi pezzi "prenotati"; solo la conferma di spedizione
-// li segna come venduti al prezzo di tentata vendita.
+// Pacco «In preparazione»: i pezzi restano in collezione, legati al pacco. «Preparato»: i pezzi sono
+// prenotati e passano in archivio. Solo la conferma di spedizione li segna come venduti.
 const misurePacco = p => {
   const dim = [p.height_cm, p.width_cm, p.depth_cm];
   const parti = [];
@@ -1358,18 +1543,18 @@ async function listaPacchi() {
 }
 
 let paccoPezzi = [];      // pezzi nel pacco in modifica: {id, name, ..., price}
-let paccoDisponibili = []; // pezzi in collezione non venduti e non prenotati altrove
+let paccoDisponibili = []; // pezzi non venduti e non già in un altro pacco
 
 async function moduloPacco(id) {
   const [p, disponibili, sugg] = await Promise.all([
     id ? api(`/api/packages/${id}`) : Promise.resolve(null),
-    api('/api/items?filter=collection'),
+    api('/api/items?filter=all'),
     api('/api/suggestions'),
   ]);
   state.suggestions = sugg;
   const spedito = !!p?.shipped;
   paccoPezzi = (p?.items ?? []).map(i => ({ ...i, price: i.price ?? '' }));
-  paccoDisponibili = disponibili.filter(it => !it.reserved || it.package?.id === p?.id);
+  paccoDisponibili = disponibili.filter(it => !it.sold && (!it.package || it.package.id === p?.id));
   // Da un pezzo (es. dettaglio "Prenota"): #/pacco/nuovo?pezzo=12
   const daPezzo = Number(new URLSearchParams(location.hash.split('?')[1] || '').get('pezzo'));
   if (!p && daPezzo) {
@@ -1400,7 +1585,7 @@ async function moduloPacco(id) {
       <section class="panel">
         <h2>Stato</h2>
         <ol class="stati-pacco">${STATI_PACCO.map((s, i) => {
-          const consentito = spedito ? i >= 2 : i <= 2;
+          const consentito = spedito || i <= 2;
           const d = i <= idx ? s.data(p) : null;
           return `<li class="${i < idx ? 'fatto' : i === idx ? 'attuale' : ''}">
             <button type="button" data-stato="${s.k}" ${consentito && i !== idx ? '' : 'disabled'}
@@ -1411,7 +1596,7 @@ async function moduloPacco(id) {
             </button></li>`;
         }).join('')}</ol>
         <p class="hint">${spedito
-          ? 'Tocca uno stato per aggiornarlo. Un pacco spedito non può tornare in preparazione.'
+          ? 'Tocca uno stato per aggiornarlo. Riportando il pacco in preparazione la spedizione viene annullata e i pezzi non sono più venduti.'
           : 'Tocca «Preparato» quando il pacco è pronto; «Spedito» conferma la spedizione e segna i pezzi come venduti.'}</p>
       </section>` : ''}
 
@@ -1427,7 +1612,7 @@ async function moduloPacco(id) {
         </label>` : ''}
         <p class="hint">${spedito
           ? 'Il pacco è spedito: i pezzi sono venduti al prezzo indicato. Se qualcosa è arrivato danneggiato puoi rettificare i prezzi: la vendita del pezzo si aggiorna e la rettifica viene annotata nelle note.'
-          : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando confermi la spedizione. Fino ad allora i pezzi restano in collezione come «prenotati».'}</p>
+          : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando confermi la spedizione. Con il pacco «In preparazione» i pezzi restano in collezione; quando è «Preparato» diventano prenotati e passano in archivio.'}</p>
       </section>
 
       ${p ? `
@@ -1442,7 +1627,10 @@ async function moduloPacco(id) {
       </section>` : ''}
 
       <section class="panel">
-        <h2>Destinatario</h2>
+        <div class="viz-head">
+          <h2>Destinatario</h2>
+          ${sugg.recipients?.length ? `<button type="button" class="btn soft small" id="scegli-destinatario">📇 Scegli dall'elenco</button>` : ''}
+        </div>
         <div class="grid-2">
           <label class="field full">Nome e cognome
             <input name="recipient_name" type="text" autocomplete="off" value="${v('recipient_name')}">
@@ -1502,7 +1690,7 @@ async function moduloPacco(id) {
 
       <div class="form-bar">
         ${p && !spedito ? '<button type="button" class="btn danger" id="elimina-pacco">Elimina</button>' : ''}
-        ${p ? `<a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica una nota di testo con contenuto, prezzi, pagamenti e note">Scarica nota</a>` : ''}
+        ${p ? `<a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica la nota del pacco in PDF: foto e prezzi dei pezzi, stato, pagamenti e note">Scarica nota (PDF)</a>` : ''}
         <span class="spacer"></span>
         <button class="btn ${spedito ? 'primary' : 'soft'}" type="submit" id="salva-pacco">Salva</button>
         ${spedito ? '' : '<button type="button" class="btn primary" id="spedisci">Conferma spedizione</button>'}
@@ -1522,6 +1710,14 @@ async function moduloPacco(id) {
       if (noto[f] && !form.elements[f].value.trim()) form.elements[f].value = noto[f];
     }
   });
+
+  // Elenco dei destinatari già usati: sceglierne uno compila tutti i suoi recapiti.
+  $('#scegli-destinatario')?.addEventListener('click', () => sceltaDestinatario(sugg.recipients, r => {
+    for (const f of ['recipient_name', 'phone', 'email', 'address', 'locker']) form.elements[f].value = r[f] ?? '';
+    if (r.carrier && !form.elements.carrier.value.trim()) form.elements.carrier.value = r.carrier;
+    toast(`Destinatario: ${r.recipient_name}`);
+    form.elements.recipient_name.closest('.panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }));
 
   $('#pacco-pezzi').addEventListener('input', e => {
     const i = e.target.dataset.prezzo;
@@ -1591,6 +1787,14 @@ async function moduloPacco(id) {
   form.querySelectorAll('[data-stato]').forEach(b => b.addEventListener('click', () => {
     const nuovo = b.dataset.stato;
     if (nuovo === 'spedito' && !spedito) { spedisci(); return; }
+    if (spedito && (nuovo === 'preparazione' || nuovo === 'preparato')
+        && !confirm('Riportare il pacco in preparazione?\n\nLa spedizione viene annullata: i pezzi non sono più venduti '
+          + 'e restano nel pacco con i suoi prezzi (prenotati e in archivio se «Preparato», in collezione se «In preparazione»). '
+          + 'Pagamenti e note restano.')) return;
+    // Seconda conferma: l'annullamento cambia le vendite già registrate.
+    if (spedito && (nuovo === 'preparazione' || nuovo === 'preparato')
+        && !confirm(`Sei sicuro? ${plur(paccoPezzi.length, 'vendita verrà cancellata', 'vendite verranno cancellate')} `
+          + `(prezzo, data e acquirente) e il pacco non risulterà più spedito.`)) return;
     if (!confermaRettifica()) return;
     const s = STATI_PACCO.find(x => x.k === nuovo);
     occupato(null, async () => {
@@ -1601,7 +1805,7 @@ async function moduloPacco(id) {
     });
   }));
   $('#elimina-pacco')?.addEventListener('click', () => {
-    if (!confirm(`Eliminare il pacco n. ${id}? I pezzi tornano disponibili (non più prenotati).`)) return;
+    if (!confirm(`Eliminare il pacco n. ${id}? I pezzi tornano disponibili in collezione.`)) return;
     occupato(null, async () => {
       await api(`/api/packages/${id}`, { method: 'DELETE' });
       toast('Pacco eliminato');
@@ -1738,6 +1942,59 @@ function renderPezziPacco(spedito) {
     </li>`).join('')}</ul>
     <div class="pacco-totale"><span>Totale</span><strong id="pacco-totale"></strong></div>`;
   aggiornaTotalePacco();
+}
+
+// Finestra con tutti i destinatari già usati (con i recapiti del loro ultimo pacco): ricerca e scelta.
+function sceltaDestinatario(destinatari, scelto) {
+  const ov = document.createElement('div');
+  ov.className = 'sheet-overlay';
+  const ordinati = [...destinatari].sort((a, b) => a.recipient_name.localeCompare(b.recipient_name, 'it'));
+  ov.innerHTML = `
+    <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Scegli il destinatario">
+      <div class="sheet-head">
+        <h2>Destinatari <span class="muted small">${ordinati.length}</span></h2>
+        <button type="button" class="x-btn" data-chiudi aria-label="Chiudi">×</button>
+      </div>
+      <div class="search">${ICON.search}<input type="search" id="cerca-dest" placeholder="Cerca per nome, città, telefono, email…" autocomplete="off"></div>
+      <ul class="scelta-lista dest-lista">${ordinati.map((r, i) => `
+        <li data-testo="${esc([r.recipient_name, r.phone, r.email, r.address, r.locker].filter(Boolean).join(' ').toLocaleLowerCase('it'))}">
+          <button type="button" data-dest="${destinatari.indexOf(r)}">
+            <span class="dest-iniziale" aria-hidden="true">${esc(r.recipient_name.trim()[0]?.toUpperCase() ?? '?')}</span>
+            <span class="cinfo">
+              <strong>${esc(r.recipient_name)}</strong>
+              ${r.address ? `<span class="muted small dest-riga">${esc(r.address.replace(/\s*\n\s*/g, ', '))}</span>` : ''}
+              <span class="muted small dest-riga">${[r.phone, r.email, r.locker ? `locker ${r.locker}` : ''].filter(Boolean).map(esc).join(' · ') || 'Nessun recapito'}</span>
+            </span>
+            <span class="dest-meta muted small">${plur(r.packages ?? 1, 'pacco', 'pacchi')}${r.last_on ? `<br>${dataIt(r.last_on)}` : ''}</span>
+          </button>
+        </li>`).join('')}
+        <li class="muted dest-nessuno" hidden style="padding:12px">Nessun destinatario corrisponde alla ricerca.</li></ul>
+      <div class="sheet-foot">
+        <button type="button" class="btn ghost" data-chiudi>Annulla</button>
+      </div>
+    </div>`;
+  document.body.append(ov);
+  document.body.classList.add('no-scroll');
+  const chiudi = () => { ov.remove(); document.body.classList.remove('no-scroll'); window.removeEventListener('hashchange', chiudi); };
+  window.addEventListener('hashchange', chiudi);
+  ov.addEventListener('click', e => {
+    if (e.target === ov || e.target.closest('[data-chiudi]')) { chiudi(); return; }
+    const b = e.target.closest('[data-dest]');
+    if (!b) return;
+    chiudi();
+    scelto(destinatari[Number(b.dataset.dest)]);
+  });
+  ov.addEventListener('keydown', e => { if (e.key === 'Escape') chiudi(); });
+  ov.querySelector('#cerca-dest').addEventListener('input', e => {
+    const q = e.target.value.trim().toLocaleLowerCase('it').split(/\s+/).filter(Boolean);
+    let visibili = 0;
+    ov.querySelectorAll('.dest-lista li[data-testo]').forEach(li => {
+      li.hidden = !q.every(t => li.dataset.testo.includes(t));
+      if (!li.hidden) visibili++;
+    });
+    ov.querySelector('.dest-nessuno').hidden = visibili > 0;
+  });
+  ov.querySelector('#cerca-dest').focus();
 }
 
 // Finestra per scegliere i pezzi da aggiungere: ricerca e selezione multipla.

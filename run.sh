@@ -20,7 +20,7 @@ if [[ ! -x venv/bin/python ]]; then
   echo "Creo l'ambiente virtuale..."
   python3 -m venv venv
 fi
-if ! venv/bin/python -c "import flask, PIL, waitress" 2>/dev/null; then
+if ! venv/bin/python -c "import flask, PIL, waitress, reportlab" 2>/dev/null; then
   venv/bin/pip install -q -r requirements.txt
 fi
 
