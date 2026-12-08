@@ -1690,7 +1690,7 @@ async function moduloPacco(id) {
 
       <div class="form-bar">
         ${p && !spedito ? '<button type="button" class="btn danger" id="elimina-pacco">Elimina</button>' : ''}
-        ${p ? `<a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica la nota del pacco in PDF: foto e prezzi dei pezzi, stato, pagamenti e note">Scarica nota (PDF)</a>` : ''}
+        ${p ? `<a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica la nota del pacco in PDF: foto e prezzi dei pezzi, stato e pagamenti">Scarica nota (PDF)</a>` : ''}
         <span class="spacer"></span>
         <button class="btn ${spedito ? 'primary' : 'soft'}" type="submit" id="salva-pacco">Salva</button>
         ${spedito ? '' : '<button type="button" class="btn primary" id="spedisci">Conferma spedizione</button>'}

@@ -1,4 +1,4 @@
-"""Nota del pacco in PDF: stato, destinatario, spedizione, pezzi con foto e prezzi, pagamenti, note.
+"""Nota del pacco in PDF: stato, destinatario, spedizione, pezzi con foto e prezzi, pagamenti.
 
 Usa i font standard del PDF (Helvetica, codifica WinAnsi): i caratteri che non vi rientrano
 vengono sostituiti, così il file si apre ovunque senza incorporare font.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 from datetime import date, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -39,6 +40,11 @@ CONTENT_W = PAGE_W - 2 * MARGIN
 HEADER_H = 30 * mm
 THUMB = 24 * mm          # lato del riquadro della foto nella tabella dei pezzi
 THUMB_PX = 360           # risoluzione della miniatura incorporata (circa 380 dpi a 24 mm)
+
+try:
+    FUSO = ZoneInfo("Europe/Rome")  # ora italiana (con l'ora legale), qualunque sia il fuso del server
+except ZoneInfoNotFoundError:  # sistema senza database dei fusi orari: si usa l'ora locale
+    FUSO = None
 
 _SOSTITUZIONI = {"→": "->", "←": "<-", "×": "x", "≈": "~", "✓": "v"}
 
@@ -223,7 +229,7 @@ def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: d
     """PDF del pacco `p` (come lo restituisce _package_out)."""
     st = _stili()
     titolo = f"Pacco n. {p['id']}"
-    generato = datetime.now().strftime("%d/%m/%Y alle %H:%M")
+    generato = datetime.now(FUSO).strftime("%d/%m/%Y alle %H:%M")
     attuale = status_order.index(p["status"]) if p["status"] in status_order else 0
 
     def pagina(canv, doc):
@@ -377,16 +383,6 @@ def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: d
         ("TOPPADDING", (1, 0), (1, 0), 8 * mm),
     ]))
     s.append(KeepTogether([blocco]))
-
-    # Note del pacco, dalla più vecchia.
-    if p["log"]:
-        s.append(Spacer(1, 6 * mm))
-        for n, nota in enumerate(reversed(p["log"])):
-            blocco_nota = [_box([Paragraph(_data(nota["created_at"]), st["small"]), Spacer(1, 1.5 * mm),
-                                 Paragraph(_t(nota["text"]), st["base"])], CONTENT_W), Spacer(1, 2.5 * mm)]
-            if n == 0:  # il titolo resta con la prima nota
-                blocco_nota.insert(0, Paragraph("Note", st["h2"]))
-            s.append(KeepTogether(blocco_nota))
 
     doc.build(s, onFirstPage=pagina, onLaterPages=pagina)
     return buf.getvalue()
