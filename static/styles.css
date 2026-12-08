@@ -46,13 +46,43 @@ html, body {
   margin: 0;
   font-family: var(--sans);
   color: var(--ink);
-  background:
-    radial-gradient(1200px 600px at 110% -10%, rgba(201, 154, 75, .18), transparent 60%),
-    radial-gradient(900px 500px at -10% 0%, rgba(139, 63, 42, .14), transparent 60%),
-    var(--bg);
-  background-attachment: fixed;
   min-height: 100%;
   -webkit-text-size-adjust: 100%;
+}
+html { background: var(--bg); }
+
+/* Sfondo animato: macchie di colore morbide che si spostano lentamente dietro il contenuto.
+   Solo gradienti e transform (niente filtri), così resta leggero anche sul telefono. */
+body::before, body::after {
+  content: ""; position: fixed; z-index: -1; pointer-events: none;
+  width: 140vmax; height: 140vmax; will-change: transform;
+}
+body::before {
+  top: -70vmax; right: -60vmax;
+  background:
+    radial-gradient(closest-side, color-mix(in srgb, var(--gold) 26%, transparent), transparent 70%) 0 0 / 60% 60% no-repeat,
+    radial-gradient(closest-side, color-mix(in srgb, var(--brand-2) 16%, transparent), transparent 70%) 70% 80% / 45% 45% no-repeat;
+  animation: sfondo-a 38s ease-in-out infinite alternate;
+}
+body::after {
+  bottom: -75vmax; left: -65vmax;
+  background:
+    radial-gradient(closest-side, color-mix(in srgb, var(--brand) 18%, transparent), transparent 70%) 30% 20% / 55% 55% no-repeat,
+    radial-gradient(closest-side, color-mix(in srgb, var(--sold) 12%, transparent), transparent 70%) 90% 60% / 40% 40% no-repeat;
+  animation: sfondo-b 46s ease-in-out infinite alternate;
+}
+@keyframes sfondo-a {
+  0%   { transform: translate(0, 0) rotate(0deg) scale(1); }
+  50%  { transform: translate(-14vmax, 10vmax) rotate(20deg) scale(1.08); }
+  100% { transform: translate(-6vmax, 22vmax) rotate(-10deg) scale(.95); }
+}
+@keyframes sfondo-b {
+  0%   { transform: translate(0, 0) rotate(0deg) scale(1); }
+  50%  { transform: translate(16vmax, -8vmax) rotate(-18deg) scale(1.1); }
+  100% { transform: translate(8vmax, -20vmax) rotate(12deg) scale(.97); }
+}
+@media (prefers-reduced-motion: reduce) {
+  body::before, body::after { animation: none; }
 }
 
 a { color: inherit; text-decoration: none; }
@@ -75,6 +105,12 @@ p { margin: 0; }
   border-bottom: 1px solid var(--line);
 }
 .brand { display: flex; align-items: center; gap: 10px; font-family: var(--serif); font-weight: 600; font-size: 1.15rem; }
+.version-tag {
+  font-family: var(--sans); font-size: .7rem; font-weight: 600; letter-spacing: .02em;
+  padding: 2px 8px; border-radius: 999px; background: var(--bg-2); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.version-tag[hidden] { display: none; }
 .logo {
   width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center;
   background: linear-gradient(135deg, var(--brand), var(--gold)); color: #fff;
@@ -835,4 +871,63 @@ body.no-scroll { overflow: hidden; }
 .sw.on { box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--brand); }
 @media (min-width: 720px) {
   .ed-stage { width: min(100%, calc(60vh * var(--ar))); }
+}
+
+/* ---------- stato, pagamenti e note dei pacchi ---------- */
+:root { --shipped: #2f6fb0; --shipped-soft: #e2edf8; }
+@media (prefers-color-scheme: dark) { :root { --shipped: #8ab8e6; --shipped-soft: #1d2c3c; } }
+.badge.st-preparazione { background: var(--reserved-soft); color: var(--reserved); }
+.badge.st-preparato { background: var(--reserved); color: var(--surface); }
+.badge.st-spedito { background: var(--shipped-soft); color: var(--shipped); }
+.badge.st-ricevuto { background: var(--sold-soft); color: var(--sold); }
+.badge.st-controllato { background: var(--sold); color: var(--surface); }
+.stati-pacco { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.stati-pacco button {
+  width: 100%; display: grid; justify-items: center; gap: 4px; padding: 10px 4px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font: inherit; cursor: pointer;
+  text-align: center; transition: border-color .15s;
+}
+.stati-pacco button:not(:disabled):hover { border-color: var(--brand-2); color: var(--ink); }
+.stati-pacco button:disabled { cursor: default; }
+.stati-pacco .pallino {
+  width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: .85rem;
+  background: var(--surface); border: 2px solid var(--line);
+}
+.stati-pacco .st-label { font-size: .8rem; font-weight: 600; line-height: 1.2; }
+.stati-pacco .st-data { font-size: .72rem; min-height: 1em; }
+.stati-pacco .fatto .pallino { background: var(--sold); border-color: var(--sold); color: #fff; }
+.stati-pacco .fatto button { color: var(--ink); }
+.stati-pacco .attuale button { border-color: var(--brand); background: var(--surface); color: var(--ink); }
+.stati-pacco .attuale .pallino { background: var(--brand); border-color: var(--brand); color: #fff; }
+@media (max-width: 520px) {
+  .stati-pacco { grid-template-columns: 1fr; }
+  .stati-pacco button { grid-template-columns: auto 1fr auto; justify-items: start; align-items: center; gap: 10px; padding: 8px 10px; }
+}
+.da-pagare { color: var(--danger); font-weight: 600; }
+.saldato { color: var(--sold); }
+.rettificato { color: var(--reserved); font-weight: 600; }
+.pag-riepilogo { margin-bottom: 14px; }
+.pag-lista { list-style: none; margin: 0 0 14px; padding: 0; display: grid; gap: 8px; }
+.pag-lista li {
+  display: grid; grid-template-columns: auto auto 1fr auto auto; align-items: center; gap: 10px;
+  padding: 8px 8px 8px 12px; border-radius: 12px; background: var(--surface-2);
+}
+.pag-nota { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9rem; }
+.pag-nuovo { display: grid; gap: 10px; grid-template-columns: repeat(2, 1fr); align-items: end; }
+.pag-nuovo .pag-nota-campo { grid-column: 1 / -1; }
+.pag-nuovo .btn { grid-column: 1 / -1; justify-self: end; }
+@media (min-width: 720px) {
+  .pag-nuovo { grid-template-columns: 150px 120px 130px 1fr auto; }
+  .pag-nuovo .pag-nota-campo, .pag-nuovo .btn { grid-column: auto; }
+  .pag-nuovo .btn { margin-bottom: 4px; }
+}
+@media (max-width: 480px) {
+  .pag-lista li { grid-template-columns: auto auto 1fr auto; }
+  .pag-lista .price { justify-self: end; }
+  .pag-lista .pag-nota { grid-column: 1 / -1; grid-row: 2; }
+  .pag-lista .pag-nota:empty { display: none; }
+}
+.pacco-lista li.spedito { grid-template-columns: auto 1fr auto; }
+@media (max-width: 480px) {
+  .form-bar #scarica-nota { flex: 1; min-width: 0; text-align: center; }
 }

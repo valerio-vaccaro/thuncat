@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -49,6 +50,21 @@ Image.MAX_IMAGE_PIXELS = 40_000_000
 REGISTRATION_OPEN = os.environ.get("CATALOGO_REGISTRATION", "1") != "0"
 HTTPS = os.environ.get("CATALOGO_HTTPS") == "1"
 CONDITIONS = ("Nuovo", "Ottimo", "Buono", "Discreto", "Da restaurare")
+
+
+def _git_version() -> str | None:
+    """Versione mostrata nella barra: il tag dell'ultimo commit, altrimenti il suo id ridotto."""
+    for cmd in (["git", "describe", "--tags", "--exact-match", "HEAD"], ["git", "rev-parse", "--short", "HEAD"]):
+        try:
+            out = subprocess.run(cmd, cwd=BASE_DIR, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None  # git non installato
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    return None
+
+
+VERSION = _git_version()  # calcolata all'avvio: dopo un aggiornamento serve riavviare
 
 
 def _load_secret_key() -> str:
@@ -138,8 +154,12 @@ CREATE TABLE IF NOT EXISTS photos (
 CREATE TABLE IF NOT EXISTS packages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name           TEXT,              -- nome libero del pacco (facoltativo)
     created_on     TEXT NOT NULL DEFAULT (date('now', 'localtime')),
     shipped_on     TEXT,              -- NULL finché il pacco non è confermato come spedito
+    status         TEXT NOT NULL DEFAULT 'preparazione',  -- vedi PACKAGE_STATUSES
+    received_on    TEXT,              -- data di arrivo al destinatario
+    checked_on     TEXT,              -- data del controllo del contenuto
     height_cm      REAL,
     width_cm       REAL,
     depth_cm       REAL,
@@ -157,9 +177,26 @@ CREATE TABLE IF NOT EXISTS package_items (
     package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
     item_id    INTEGER NOT NULL UNIQUE REFERENCES items(id) ON DELETE CASCADE,  -- un pezzo sta in un solo pacco
     price      REAL,                  -- prezzo di tentata vendita
+    original_price REAL,              -- prezzo prima di una rettifica dopo la spedizione (es. arrivo danneggiato)
     position   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (package_id, item_id)
 );
+CREATE TABLE IF NOT EXISTS package_payments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    date       TEXT NOT NULL,
+    amount     REAL NOT NULL,
+    kind       TEXT NOT NULL,         -- 'acconto' | 'saldo'
+    note       TEXT
+);
+CREATE TABLE IF NOT EXISTS package_notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_payments_package ON package_payments(package_id);
+CREATE INDEX IF NOT EXISTS idx_pnotes_package ON package_notes(package_id);
 CREATE INDEX IF NOT EXISTS idx_packages_user ON packages(user_id);
 CREATE INDEX IF NOT EXISTS idx_estimates_item ON estimates(item_id);
 CREATE INDEX IF NOT EXISTS idx_photos_item ON photos(item_id);
@@ -189,6 +226,17 @@ def init_db() -> None:
         ucols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
         if "session_version" not in ucols:
             conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
+        # Migrazione: stato del pacco, date di ricezione/controllo, rettifiche di prezzo.
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(packages)")}
+        if "status" not in pcols:
+            conn.execute("ALTER TABLE packages ADD COLUMN status TEXT NOT NULL DEFAULT 'preparazione'")
+            conn.execute("UPDATE packages SET status = 'spedito' WHERE shipped_on IS NOT NULL")
+        for col in ("name", "received_on", "checked_on"):
+            if col not in pcols:
+                conn.execute(f"ALTER TABLE packages ADD COLUMN {col} TEXT")
+        picols = {r[1] for r in conn.execute("PRAGMA table_info(package_items)")}
+        if "original_price" not in picols:
+            conn.execute("ALTER TABLE package_items ADD COLUMN original_price REAL")
         conn.commit()
     _restrict_permissions()
 
@@ -439,6 +487,11 @@ def login():
 def logout():
     session.clear()
     return "", 204
+
+
+@app.get("/api/version")
+def version():
+    return jsonify(version=VERSION)
 
 
 @app.get("/api/me")
@@ -880,8 +933,14 @@ def summary():
 
 # Campi dei pacchi con suggerimenti (il tracking è unico per pacco, le note sono libere).
 PACKAGE_SUGGEST = ("carrier", "recipient_name", "address", "locker", "phone", "email")
-PACKAGE_TEXT = ("carrier", "tracking", "recipient_name", "address", "locker", "phone", "email", "notes")
+PACKAGE_TEXT = ("name", "carrier", "tracking", "recipient_name", "address", "locker", "phone", "email", "notes")
 PACKAGE_NUM = (("height_cm", "Altezza"), ("width_cm", "Larghezza"), ("depth_cm", "Profondità"), ("weight_g", "Peso"))
+# Stati del pacco, in ordine. I primi due tengono i pezzi prenotati; da «spedito» in poi sono venduti.
+PACKAGE_STATUSES = ("preparazione", "preparato", "spedito", "ricevuto", "controllato")
+STATUS_LABELS = {"preparazione": "In preparazione", "preparato": "Preparato", "spedito": "Spedito",
+                 "ricevuto": "Ricevuto", "controllato": "Controllato"}
+PAYMENT_KINDS = ("acconto", "saldo")
+MAX_NOTE = 2000
 
 
 def _fetch_package(db: sqlite3.Connection, pid: int) -> sqlite3.Row:
@@ -894,7 +953,8 @@ def _fetch_package(db: sqlite3.Connection, pid: int) -> sqlite3.Row:
 def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     items = []
     for r in db.execute(
-            """SELECT i.*, pi.price AS pkg_price FROM package_items pi JOIN items i ON i.id = pi.item_id
+            """SELECT i.*, pi.price AS pkg_price, pi.original_price AS pkg_original
+               FROM package_items pi JOIN items i ON i.id = pi.item_id
                WHERE pi.package_id = ? ORDER BY pi.position, i.name COLLATE NOCASE""", (row["id"],)):
         foto = db.execute("SELECT filename FROM photos WHERE item_id = ? ORDER BY position, id LIMIT 1",
                           (r["id"],)).fetchone()
@@ -902,15 +962,65 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
                            (r["id"],)).fetchone()
         items.append({
             "id": r["id"], "name": r["name"], "brand": r["brand"], "colour": r["colour"],
-            "collection": r["collection"], "price": r["pkg_price"],
+            "collection": r["collection"], "price": r["pkg_price"], "original_price": r["pkg_original"],
             "estimate": stima["price"] if stima else None,
             "photo": f"/uploads/{foto['filename']}" if foto else None,
         })
-    out = {k: row[k] for k in ("id", "created_on", "shipped_on", *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM))}
+    out = {k: row[k] for k in ("id", "created_on", "shipped_on", "received_on", "checked_on", "status",
+                               *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM))}
     out["shipped"] = row["shipped_on"] is not None
     out["items"] = items
     out["total"] = round(sum(i["price"] or 0 for i in items), 2)
+    out["payments"] = [dict(r) for r in db.execute(
+        "SELECT id, date, amount, kind, note FROM package_payments WHERE package_id = ? ORDER BY date, id",
+        (row["id"],))]
+    out["paid"] = round(sum(p["amount"] for p in out["payments"]), 2)
+    out["remaining"] = round(out["total"] - out["paid"], 2)
+    out["log"] = [dict(r) for r in db.execute(
+        "SELECT id, text, created_at FROM package_notes WHERE package_id = ? ORDER BY id DESC", (row["id"],))]
     return out
+
+
+def _euro_txt(n) -> str:
+    if n is None:
+        return "—"
+    s = f"{abs(n):,.2f}".replace(",", "§").replace(".", ",").replace("§", ".")
+    return f"{'-' if n < 0 else ''}{s} €"
+
+
+def _add_package_note(db: sqlite3.Connection, pid: int, text: str) -> None:
+    db.execute("INSERT INTO package_notes (package_id, text) VALUES (?, ?)", (pid, text[:MAX_NOTE]))
+
+
+def _rettifica_prezzi(db: sqlite3.Connection, pid: int, voci, motivo: str | None) -> None:
+    """Pacco già spedito: cambia i prezzi (es. arrivo danneggiato), aggiorna le vendite e lo annota."""
+    if not isinstance(voci, list):
+        return
+    attuali = {r["item_id"]: r for r in db.execute(
+        """SELECT pi.item_id, pi.price, pi.original_price, i.name FROM package_items pi
+           JOIN items i ON i.id = pi.item_id WHERE pi.package_id = ?""", (pid,))}
+    cambi = []
+    for v in voci:
+        try:
+            item_id = int(v.get("item_id")) if isinstance(v, dict) else None
+        except (TypeError, ValueError):
+            item_id = None
+        if item_id not in attuali:
+            continue
+        r = attuali[item_id]
+        nuovo = _money(v.get("price"))
+        if nuovo == r["price"]:
+            continue
+        originale = r["original_price"] if r["original_price"] is not None else r["price"]
+        db.execute("UPDATE package_items SET price = ?, original_price = ? WHERE package_id = ? AND item_id = ?",
+                   (nuovo, None if nuovo == originale else originale, pid, item_id))
+        db.execute("UPDATE items SET sale_price = ? WHERE id = ?", (nuovo, item_id))
+        cambi.append(f"«{r['name']}»: {_euro_txt(r['price'])} → {_euro_txt(nuovo)}")
+    if cambi:
+        testo = "Prezzi rettificati — " + "; ".join(cambi)
+        if motivo:
+            testo += f". Motivo: {motivo}"
+        _add_package_note(db, pid, testo)
 
 
 def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
@@ -936,12 +1046,19 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     db.execute(f"UPDATE packages SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?", (*values.values(), pid))
 
     if shipped:
-        # Pacco già spedito: pezzi e prezzi sono definitivi; si aggiornano data e acquirente delle vendite.
+        # Pacco già spedito: i pezzi sono definitivi; si aggiornano date, acquirente delle vendite
+        # ed eventuali rettifiche di prezzo.
         shipped_on = _date(data.get("shipped_on")) or row["shipped_on"]
-        db.execute("UPDATE packages SET shipped_on = ? WHERE id = ?", (shipped_on, pid))
+        stato = PACKAGE_STATUSES.index(row["status"])
+        received_on = (_date(data.get("received_on")) or row["received_on"]) if stato >= 3 else None
+        checked_on = (_date(data.get("checked_on")) or row["checked_on"]) if stato >= 4 else None
+        db.execute("UPDATE packages SET shipped_on = ?, received_on = ?, checked_on = ? WHERE id = ?",
+                   (shipped_on, received_on, checked_on, pid))
         db.execute("""UPDATE items SET sale_date = ?, buyer = ?
                       WHERE id IN (SELECT item_id FROM package_items WHERE package_id = ?)""",
                    (shipped_on, values["recipient_name"], pid))
+        motivo = _text(data.get("adjust_reason"))
+        _rettifica_prezzi(db, pid, data.get("items"), motivo[:500] if motivo else None)
         return pid
 
     voci = data.get("items")
@@ -1024,12 +1141,213 @@ def ship_package(pid: int):
     if not voci:
         abort(400, description="Il pacco è vuoto: aggiungi almeno un pezzo.")
     shipped_on = _date((request.get_json(silent=True) or {}).get("shipped_on")) or date.today().isoformat()
-    db.execute("UPDATE packages SET shipped_on = ? WHERE id = ?", (shipped_on, pid))
+    db.execute("UPDATE packages SET shipped_on = ?, status = 'spedito' WHERE id = ?", (shipped_on, pid))
     for v in voci:
         db.execute("UPDATE items SET sold = 1, sale_price = ?, sale_date = ?, buyer = ? WHERE id = ?",
                    (v["price"], shipped_on, row["recipient_name"], v["item_id"]))
     db.commit()
     return jsonify(_package_out(db, _fetch_package(db, pid)))
+
+
+@app.post("/api/packages/<int:pid>/status")
+@login_required
+def package_status(pid: int):
+    """Cambia lo stato. La spedizione si conferma con /ship; un pacco spedito non torna in preparazione."""
+    db = get_db()
+    row = _fetch_package(db, pid)
+    data = request.get_json(silent=True) or {}
+    nuovo = data.get("status")
+    if nuovo not in PACKAGE_STATUSES:
+        abort(400, description="Stato non valido.")
+    spedito = row["shipped_on"] is not None
+    if nuovo in ("preparazione", "preparato") and spedito:
+        abort(400, description="Il pacco è già spedito: non può tornare in preparazione.")
+    if nuovo not in ("preparazione", "preparato") and not spedito:
+        abort(400, description="Prima conferma la spedizione del pacco.")
+    quando = _date(data.get("date")) or date.today().isoformat()
+    received_on = checked_on = None
+    if nuovo == "ricevuto":
+        received_on = row["received_on"] or quando
+    elif nuovo == "controllato":
+        received_on = row["received_on"] or quando
+        checked_on = row["checked_on"] or quando
+    db.execute("UPDATE packages SET status = ?, received_on = ?, checked_on = ? WHERE id = ?",
+               (nuovo, received_on, checked_on, pid))
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, pid)))
+
+
+@app.post("/api/packages/<int:pid>/payments")
+@login_required
+def add_payment(pid: int):
+    db = get_db()
+    _fetch_package(db, pid)
+    data = request.get_json(silent=True) or {}
+    amount = _money(data.get("amount"))
+    if not amount:
+        abort(400, description="Indica un importo maggiore di zero.")
+    kind = data.get("kind")
+    if kind not in PAYMENT_KINDS:
+        abort(400, description="Tipo di pagamento non valido (acconto o saldo).")
+    note = _text(data.get("note"))
+    if note and len(note) > 500:
+        abort(400, description="La nota del pagamento è troppo lunga (massimo 500 caratteri).")
+    db.execute("INSERT INTO package_payments (package_id, date, amount, kind, note) VALUES (?, ?, ?, ?, ?)",
+               (pid, _date(data.get("date")) or date.today().isoformat(), amount, kind, note))
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, pid))), 201
+
+
+@app.delete("/api/package-payments/<int:pay_id>")
+@login_required
+def delete_payment(pay_id: int):
+    db = get_db()
+    row = db.execute("""SELECT pp.package_id FROM package_payments pp JOIN packages p ON p.id = pp.package_id
+                        WHERE pp.id = ? AND p.user_id = ?""", (pay_id, g.user["id"])).fetchone()
+    if row is None:
+        abort(404, description="Pagamento non trovato.")
+    db.execute("DELETE FROM package_payments WHERE id = ?", (pay_id,))
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, row["package_id"])))
+
+
+@app.post("/api/packages/<int:pid>/notes")
+@login_required
+def add_package_note(pid: int):
+    db = get_db()
+    _fetch_package(db, pid)
+    text = _text((request.get_json(silent=True) or {}).get("text"))
+    if not text:
+        abort(400, description="La nota non può essere vuota.")
+    if len(text) > MAX_NOTE:
+        abort(400, description=f"La nota è troppo lunga (massimo {MAX_NOTE} caratteri).")
+    _add_package_note(db, pid, text)
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, pid))), 201
+
+
+@app.delete("/api/package-notes/<int:note_id>")
+@login_required
+def delete_package_note(note_id: int):
+    db = get_db()
+    row = db.execute("""SELECT n.package_id FROM package_notes n JOIN packages p ON p.id = n.package_id
+                        WHERE n.id = ? AND p.user_id = ?""", (note_id, g.user["id"])).fetchone()
+    if row is None:
+        abort(404, description="Nota non trovata.")
+    db.execute("DELETE FROM package_notes WHERE id = ?", (note_id,))
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, row["package_id"])))
+
+
+def _data_txt(s: str | None) -> str:
+    if not s:
+        return "—"
+    try:
+        return date.fromisoformat(s[:10]).strftime("%d/%m/%Y") + (s[10:16].replace("T", " ") if len(s) > 10 else "")
+    except ValueError:
+        return s
+
+
+def _package_note_text(p: dict) -> str:
+    """Nota di testo con tutto il pacco: stato, destinatario, contenuto e prezzi, pagamenti, note."""
+    righe: list[str] = []
+    add = righe.append
+
+    def sezione(titolo: str) -> None:
+        add("")
+        add(titolo.upper())
+        add("-" * len(titolo))
+
+    def campo(etichetta: str, valore) -> None:
+        if valore not in (None, ""):
+            testo = str(valore).replace("\r\n", "\n").replace("\n", "\n" + " " * 16)
+            add(f"  {etichetta + ':':<14}{testo}")
+
+    titolo = f"PACCO N. {p['id']}" + (f" — {p['name']}" if p["name"] else "")
+    add(titolo)
+    add("=" * len(titolo))
+    add(f"Nota generata il {datetime.now().strftime('%d/%m/%Y alle %H:%M')}")
+
+    sezione("Stato")
+    add(f"  Stato attuale: {STATUS_LABELS.get(p['status'], p['status'])}")
+    date_stato = {"preparazione": p["created_on"], "spedito": p["shipped_on"],
+                  "ricevuto": p["received_on"], "controllato": p["checked_on"]}
+    attuale = PACKAGE_STATUSES.index(p["status"]) if p["status"] in PACKAGE_STATUSES else 0
+    for i, s in enumerate(PACKAGE_STATUSES):
+        segno = "[x]" if i <= attuale else "[ ]"
+        quando = date_stato.get(s)
+        add(f"  {segno} {STATUS_LABELS[s]:<16}{_data_txt(quando) if quando and i <= attuale else ''}".rstrip())
+
+    sezione("Destinatario")
+    campo("Nome", p["recipient_name"])
+    campo("Cellulare", p["phone"])
+    campo("Email", p["email"])
+    campo("Indirizzo", p["address"])
+    campo("Locker", p["locker"])
+    if not any(p[k] for k in ("recipient_name", "phone", "email", "address", "locker")):
+        add("  Non indicato")
+
+    sezione("Spedizione")
+    campo("Vettore", p["carrier"])
+    campo("Tracking", p["tracking"])
+    dim = [p["height_cm"], p["width_cm"], p["depth_cm"]]
+    if any(x is not None for x in dim):
+        campo("Misure", " × ".join("–" if x is None else f"{x:g}" for x in dim) + " cm")
+    if p["weight_g"] is not None:
+        campo("Peso", f"{p['weight_g'] / 1000:g} kg" if p["weight_g"] >= 1000 else f"{p['weight_g']:g} g")
+    campo("Note", p["notes"])
+    if not any(p[k] is not None and p[k] != "" for k in ("carrier", "tracking", "height_cm", "width_cm",
+                                                         "depth_cm", "weight_g", "notes")):
+        add("  Non indicata")
+
+    sezione(f"Contenuto ({len(p['items'])} {'pezzo' if len(p['items']) == 1 else 'pezzi'})")
+    if not p["items"]:
+        add("  Nessun pezzo")
+    larghezza = max([len(i["name"]) for i in p["items"]] + [10])
+    larghezza = min(larghezza, 40)
+    for n, i in enumerate(p["items"], 1):
+        nome = i["name"] if len(i["name"]) <= larghezza else i["name"][:larghezza - 1] + "…"
+        add(f"  {n:>2}. {nome:<{larghezza}}  {_euro_txt(i['price']) if i['price'] is not None else 'senza prezzo':>14}")
+        dettagli = " · ".join(x for x in (i["brand"], i["collection"], i["colour"]) if x)
+        if dettagli:
+            add(f"      {dettagli}")
+        if i["original_price"] is not None:
+            add(f"      Prezzo rettificato (era {_euro_txt(i['original_price'])})")
+    add(f"  {'':>2}  {'TOTALE':<{larghezza}}  {_euro_txt(p['total']):>14}")
+
+    sezione("Pagamenti")
+    if not p["payments"]:
+        add("  Nessun pagamento registrato")
+    for pay in p["payments"]:
+        riga = f"  {_data_txt(pay['date'])}  {pay['kind'].capitalize():<8} {_euro_txt(pay['amount']):>14}"
+        add(riga + (f"  {pay['note']}" if pay["note"] else ""))
+    add("")
+    add(f"  {'Totale pacco:':<16}{_euro_txt(p['total']):>14}")
+    add(f"  {'Pagato:':<16}{_euro_txt(p['paid']):>14}")
+    if p["remaining"] > 0:
+        add(f"  {'Da pagare:':<16}{_euro_txt(p['remaining']):>14}")
+    elif p["remaining"] < 0:
+        add(f"  {'Pagato in più:':<16}{_euro_txt(-p['remaining']):>14}")
+    else:
+        add(f"  {'Da pagare:':<16}{_euro_txt(0):>14}  (saldato)")
+
+    if p["log"]:
+        sezione("Note")
+        for n in reversed(p["log"]):  # dalla più vecchia
+            testo = n["text"].replace("\r\n", "\n").replace("\n", "\n" + " " * 4)
+            add(f"  {_data_txt(n['created_at'])}")
+            add(f"    {testo}")
+    return "\n".join(righe) + "\n"
+
+
+@app.get("/api/packages/<int:pid>/nota")
+@login_required
+def package_note_download(pid: int):
+    db = get_db()
+    p = _package_out(db, _fetch_package(db, pid))
+    buf = io.BytesIO(_package_note_text(p).encode("utf-8"))
+    return send_file(buf, mimetype="text/plain; charset=utf-8", as_attachment=True,
+                     download_name=f"pacco-{pid}-{date.today().isoformat()}.txt")
 
 
 # ---------- backup (ZIP: dati in backup.json, foto in foto/) ----------
@@ -1067,9 +1385,16 @@ def backup_download():
             pezzi.append(item)
         pacchi = []
         for r in db.execute("SELECT * FROM packages WHERE user_id = ? ORDER BY id", (g.user["id"],)):
-            pacco = {k: r[k] for k in ("created_on", "shipped_on", *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM))}
-            pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"]} for v in db.execute(
-                "SELECT item_id, price FROM package_items WHERE package_id = ? ORDER BY position", (r["id"],))]
+            pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on",
+                                       *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM))}
+            pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"], "original_price": v["original_price"]}
+                              for v in db.execute("""SELECT item_id, price, original_price FROM package_items
+                                                     WHERE package_id = ? ORDER BY position""", (r["id"],))]
+            pacco["pagamenti"] = [dict(v) for v in db.execute(
+                "SELECT date, amount, kind, note FROM package_payments WHERE package_id = ? ORDER BY date, id",
+                (r["id"],))]
+            pacco["note"] = [dict(v) for v in db.execute(
+                "SELECT text, created_at FROM package_notes WHERE package_id = ? ORDER BY id", (r["id"],))]
             pacchi.append(pacco)
         manifest = {"versione": BACKUP_VERSION,
                     "creato": datetime.now().isoformat(timespec="seconds"),
@@ -1190,10 +1515,36 @@ def backup_restore():
             for pk in manifest.get("pacchi") or []:
                 if not isinstance(pk, dict):
                     continue
+                shipped_on = _date(pk.get("shipped_on"))
+                # Stato coerente con la spedizione (i backup più vecchi non hanno lo stato).
+                stato = pk.get("status") if pk.get("status") in PACKAGE_STATUSES else None
+                if shipped_on and stato not in PACKAGE_STATUSES[2:]:
+                    stato = "spedito"
+                elif not shipped_on and stato not in PACKAGE_STATUSES[:2]:
+                    stato = "preparazione"
+                indice = PACKAGE_STATUSES.index(stato)
                 cur = db.execute(
-                    "INSERT INTO packages (user_id, created_on, shipped_on) VALUES (?, COALESCE(?, date('now', 'localtime')), ?)",
-                    (g.user["id"], _date(pk.get("created_on")), _date(pk.get("shipped_on"))))
+                    """INSERT INTO packages (user_id, created_on, shipped_on, status, received_on, checked_on)
+                       VALUES (?, COALESCE(?, date('now', 'localtime')), ?, ?, ?, ?)""",
+                    (g.user["id"], _date(pk.get("created_on")), shipped_on, stato,
+                     _date(pk.get("received_on")) if indice >= 3 else None,
+                     _date(pk.get("checked_on")) if indice >= 4 else None))
                 pid = cur.lastrowid
+                for pay in pk.get("pagamenti") or []:
+                    if not isinstance(pay, dict) or pay.get("kind") not in PAYMENT_KINDS:
+                        continue
+                    importo = _money(pay.get("amount"))
+                    if importo:
+                        nota = _text(pay.get("note"))
+                        db.execute("INSERT INTO package_payments (package_id, date, amount, kind, note) VALUES (?, ?, ?, ?, ?)",
+                                   (pid, _date(pay.get("date")) or date.today().isoformat(), importo, pay["kind"],
+                                    nota[:500] if nota else None))
+                for n in pk.get("note") or []:
+                    text = _text(n.get("text")) if isinstance(n, dict) else None
+                    if text:
+                        db.execute("""INSERT INTO package_notes (package_id, text, created_at)
+                                      VALUES (?, ?, COALESCE(?, datetime('now', 'localtime')))""",
+                                   (pid, text[:MAX_NOTE], _text(n.get("created_at"))))
                 campi = {k: _text(pk.get(k)) for k in PACKAGE_TEXT}
                 campi.update({k: _number(pk.get(k), e) for k, e in PACKAGE_NUM})
                 db.execute(f"UPDATE packages SET {', '.join(f'{k} = ?' for k in campi)} WHERE id = ?",
@@ -1201,8 +1552,9 @@ def backup_restore():
                 for pos, v in enumerate(pk.get("pezzi") or []):
                     nuovo = nuovi_id.get(v.get("id")) if isinstance(v, dict) else None
                     if nuovo is not None:
-                        db.execute("INSERT OR IGNORE INTO package_items (package_id, item_id, price, position) VALUES (?, ?, ?, ?)",
-                                   (pid, nuovo, _money(v.get("price")), pos))
+                        db.execute("""INSERT OR IGNORE INTO package_items (package_id, item_id, price, original_price, position)
+                                      VALUES (?, ?, ?, ?, ?)""",
+                                   (pid, nuovo, _money(v.get("price")), _money(v.get("original_price")), pos))
             db.commit()
         except BaseException:
             db.rollback()

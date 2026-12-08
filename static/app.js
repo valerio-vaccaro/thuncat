@@ -1305,21 +1305,39 @@ const misurePacco = p => {
   return parti.join(' · ');
 };
 
+// Stati del pacco, in ordine (come PACKAGE_STATUSES nel backend).
+const STATI_PACCO = [
+  { k: 'preparazione', label: 'In preparazione', data: p => p.created_on },
+  { k: 'preparato', label: 'Preparato', data: () => null },
+  { k: 'spedito', label: 'Spedito', data: p => p.shipped_on },
+  { k: 'ricevuto', label: 'Ricevuto', data: p => p.received_on },
+  { k: 'controllato', label: 'Controllato', data: p => p.checked_on },
+];
+const indiceStato = p => Math.max(0, STATI_PACCO.findIndex(s => s.k === p.status));
+const etichettaStato = p => {
+  const s = STATI_PACCO[indiceStato(p)];
+  const d = s.k === 'preparazione' ? null : s.data(p);
+  return d ? `${s.label} il ${dataIt(d)}` : s.label;
+};
+const titoloPacco = p => p.name ? esc(p.name) : `Pacco n. ${p.id}`;
+const residuoTesto = p => p.remaining > 0 ? `da pagare ${euro(p.remaining)}`
+  : p.remaining < 0 ? `pagato in più ${euro(-p.remaining)}` : p.total > 0 ? 'saldato' : '';
+
 async function listaPacchi() {
   const pacchi = await api('/api/packages');
   const aperti = pacchi.filter(p => !p.shipped), spediti = pacchi.filter(p => p.shipped);
   const card = p => `
     <a class="pacco-card ${p.shipped ? 'is-shipped' : ''}" href="#/pacco/${p.id}">
       <div class="pacco-top">
-        <strong>Pacco n. ${p.id}</strong>
-        <span class="badge ${p.shipped ? 'sold' : 'reserved'}">${p.shipped ? `Spedito il ${dataIt(p.shipped_on)}` : 'Da spedire'}</span>
+        <strong>${titoloPacco(p)}${p.name ? ` <span class="muted small">n. ${p.id}</span>` : ''}</strong>
+        <span class="badge st-${p.status}">${etichettaStato(p)}</span>
       </div>
       <div class="pacco-dest">${esc(p.recipient_name) || '<span class="muted">Destinatario non indicato</span>'}${p.locker ? ` · <span class="muted">locker ${esc(p.locker)}</span>` : ''}</div>
       <div class="pacco-thumbs">${p.items.slice(0, 6).map(i =>
         `<span class="thumb-sm" title="${esc(i.name)}">${i.photo ? `<img src="${esc(i.photo)}" alt="" loading="lazy">` : '🏺'}</span>`).join('')}
         ${p.items.length > 6 ? `<span class="thumb-sm more">+${p.items.length - 6}</span>` : ''}</div>
       <div class="pacco-foot">
-        <span>${plur(p.items.length, 'pezzo', 'pezzi')} · <span class="price">${euro(p.total)}</span></span>
+        <span>${plur(p.items.length, 'pezzo', 'pezzi')} · <span class="price">${euro(p.total)}</span>${residuoTesto(p) ? ` · <span class="${p.remaining > 0 ? 'da-pagare' : 'muted'}">${residuoTesto(p)}</span>` : ''}</span>
         <span class="muted small">${[p.carrier, p.tracking].filter(Boolean).map(esc).join(' · ') || `creato il ${dataIt(p.created_on)}`}</span>
       </div>
     </a>`;
@@ -1359,28 +1377,69 @@ async function moduloPacco(id) {
     if (it) paccoPezzi.push(voceDaPezzo(it));
   }
   const v = k => esc(p?.[k] ?? '');
+  const idx = p ? indiceStato(p) : 0;
 
   render(`
     <a class="btn soft small back-btn" href="#/pacchi">← Prenotazioni</a>
     <header class="page-head">
       <div>
-        <p class="eyebrow">${p ? `Creato il ${dataIt(p.created_on)}` : 'Nuovo pacco'}</p>
-        <h1>${p ? `Pacco n. ${p.id}` : 'Prepara un pacco'}</h1>
+        <p class="eyebrow">${p ? `${p.name ? `Pacco n. ${p.id} · ` : ''}Creato il ${dataIt(p.created_on)}` : 'Nuovo pacco'}</p>
+        <h1>${p ? titoloPacco(p) : 'Prepara un pacco'}</h1>
       </div>
-      ${p ? `<span class="badge ${spedito ? 'sold' : 'reserved'}">${spedito ? `Spedito il ${dataIt(p.shipped_on)}` : 'Da spedire · pezzi prenotati'}</span>` : ''}
+      ${p ? `<span class="badge st-${p.status}">${etichettaStato(p)}</span>` : ''}
     </header>
 
     <form id="modulo-pacco" class="stack" novalidate>
+      <section class="panel">
+        <label class="field">Nome del pacco
+          <input name="name" type="text" autocomplete="off" maxlength="120" placeholder="Facoltativo, es. Ordine Maria – Natale" value="${v('name')}">
+        </label>
+      </section>
+
+      ${p ? `
+      <section class="panel">
+        <h2>Stato</h2>
+        <ol class="stati-pacco">${STATI_PACCO.map((s, i) => {
+          const consentito = spedito ? i >= 2 : i <= 2;
+          const d = i <= idx ? s.data(p) : null;
+          return `<li class="${i < idx ? 'fatto' : i === idx ? 'attuale' : ''}">
+            <button type="button" data-stato="${s.k}" ${consentito && i !== idx ? '' : 'disabled'}
+              ${i === idx ? 'aria-current="step"' : ''}>
+              <span class="pallino">${i < idx ? '✓' : i + 1}</span>
+              <span class="st-label">${s.label}</span>
+              <span class="st-data">${d ? dataIt(d) : ''}</span>
+            </button></li>`;
+        }).join('')}</ol>
+        <p class="hint">${spedito
+          ? 'Tocca uno stato per aggiornarlo. Un pacco spedito non può tornare in preparazione.'
+          : 'Tocca «Preparato» quando il pacco è pronto; «Spedito» conferma la spedizione e segna i pezzi come venduti.'}</p>
+      </section>` : ''}
+
       <section class="panel">
         <div class="viz-head">
           <h2>Pezzi nel pacco</h2>
           ${spedito ? '' : '<button type="button" class="btn soft small" id="aggiungi-pezzi">+ Aggiungi pezzi</button>'}
         </div>
         <div id="pacco-pezzi"></div>
+        ${spedito ? `
+        <label class="field" style="margin-top:14px">Motivo della rettifica
+          <input name="adjust_reason" type="text" autocomplete="off" maxlength="500" placeholder="es. arrivato danneggiato: vetrina scheggiata">
+        </label>` : ''}
         <p class="hint">${spedito
-          ? 'Il pacco è spedito: i pezzi sono stati segnati come venduti al prezzo indicato.'
+          ? 'Il pacco è spedito: i pezzi sono venduti al prezzo indicato. Se qualcosa è arrivato danneggiato puoi rettificare i prezzi: la vendita del pezzo si aggiorna e la rettifica viene annotata nelle note.'
           : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando confermi la spedizione. Fino ad allora i pezzi restano in collezione come «prenotati».'}</p>
       </section>
+
+      ${p ? `
+      <section class="panel" id="pagamenti"></section>
+      <section class="panel">
+        <h2>Note</h2>
+        <div id="note-pacco"></div>
+        <div class="note-form">
+          <textarea id="nuova-nota-pacco" maxlength="2000" placeholder="Scrivi una nota: accordi, danni all'arrivo, esito del controllo…"></textarea>
+          <button class="btn primary small" type="button" id="aggiungi-nota-pacco">Aggiungi nota</button>
+        </div>
+      </section>` : ''}
 
       <section class="panel">
         <h2>Destinatario</h2>
@@ -1418,6 +1477,12 @@ async function moduloPacco(id) {
           <label class="field">Data di spedizione
             <input name="shipped_on" type="date" value="${spedito ? v('shipped_on') : oggi()}">
           </label>
+          ${idx >= 3 ? `<label class="field">Data di ricezione
+            <input name="received_on" type="date" value="${v('received_on')}">
+          </label>` : ''}
+          ${idx >= 4 ? `<label class="field">Data del controllo
+            <input name="checked_on" type="date" value="${v('checked_on')}">
+          </label>` : ''}
         </div>
         ${spedito ? '' : '<p class="hint">La data di spedizione viene registrata quando confermi la spedizione.</p>'}
       </section>
@@ -1430,13 +1495,14 @@ async function moduloPacco(id) {
           <label class="field">Profondità (cm)<input name="depth_cm" type="number" inputmode="decimal" step="any" min="0" value="${v('depth_cm')}"></label>
           <label class="field">Peso (g)<input name="weight_g" type="number" inputmode="decimal" step="any" min="0" value="${v('weight_g')}"></label>
         </div>
-        <label class="field" style="margin-top:14px">Note
+        <label class="field" style="margin-top:14px">Note per la spedizione
           <textarea name="notes" rows="2">${v('notes')}</textarea>
         </label>
       </section>
 
       <div class="form-bar">
         ${p && !spedito ? '<button type="button" class="btn danger" id="elimina-pacco">Elimina</button>' : ''}
+        ${p ? `<a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica una nota di testo con contenuto, prezzi, pagamenti e note">Scarica nota</a>` : ''}
         <span class="spacer"></span>
         <button class="btn ${spedito ? 'primary' : 'soft'}" type="submit" id="salva-pacco">Salva</button>
         ${spedito ? '' : '<button type="button" class="btn primary" id="spedisci">Conferma spedizione</button>'}
@@ -1444,6 +1510,7 @@ async function moduloPacco(id) {
     </form>`);
 
   renderPezziPacco(spedito);
+  if (p) { renderPagamenti(p); renderNotePacco(p); }
   const form = $('#modulo-pacco');
   for (const f of ['recipient_name', 'phone', 'email', 'address', 'locker', 'carrier']) attachCombo(form.elements[f], f);
   // Un destinatario già usato completa i recapiti vuoti con quelli del suo ultimo pacco.
@@ -1480,25 +1547,37 @@ async function moduloPacco(id) {
     return id ? api(`/api/packages/${id}`, json('PUT', d)) : api('/api/packages', json('POST', d));
   };
   const occupato = async (btn, fn) => {
-    form.querySelectorAll('.form-bar button').forEach(b => { b.disabled = true; });
+    form.querySelectorAll('.form-bar button, [data-stato]').forEach(b => { b.dataset.eraDisabled = b.disabled ? '1' : ''; b.disabled = true; });
     try { await fn(); } catch (err) { toast(err.message, 'errore'); }
-    finally { form.querySelectorAll('.form-bar button').forEach(b => { b.disabled = false; }); }
+    finally { form.querySelectorAll('.form-bar button, [data-stato]').forEach(b => { b.disabled = !!b.dataset.eraDisabled; }); }
+  };
+  // Prezzi rettificati su un pacco spedito: conferma prima di salvare.
+  const confermaRettifica = () => {
+    if (!spedito) return true;
+    const cambiati = paccoPezzi.filter(i => {
+      const orig = p.items.find(x => x.id === i.id);
+      const nuovo = i.price === '' ? null : Number(String(i.price).replace(',', '.'));
+      return orig && nuovo !== orig.price;
+    });
+    if (!cambiati.length) return true;
+    return confirm(`Rettificare il prezzo di ${plur(cambiati.length, 'pezzo', 'pezzi')}? Anche il prezzo di vendita registrato cambierà.`);
   };
 
   form.addEventListener('submit', e => {
     e.preventDefault();
+    if (!confermaRettifica()) return;
     occupato(null, async () => {
       const salvato = await salva();
       toast('Pacco salvato');
       if (!id) location.hash = `#/pacco/${salvato.id}`; else moduloPacco(id);
     });
   });
-  $('#spedisci')?.addEventListener('click', () => {
+  const spedisci = () => {
     if (!paccoPezzi.length) { toast('Aggiungi almeno un pezzo al pacco.', 'errore'); return; }
     const senzaPrezzo = paccoPezzi.filter(i => i.price === '' || i.price == null).length;
     const data = form.elements.shipped_on.value || oggi();
     const msg = `Confermi la spedizione del ${dataIt(data)}?\n\n${plur(paccoPezzi.length, 'pezzo verrà segnato', 'pezzi verranno segnati')} come venduto al prezzo indicato`
-      + `${senzaPrezzo ? ` (${senzaPrezzo} senza prezzo)` : ''}. Dopo la conferma pezzi e prezzi non si possono più cambiare.`;
+      + `${senzaPrezzo ? ` (${senzaPrezzo} senza prezzo)` : ''}. Dopo la conferma non potrai più aggiungere o togliere pezzi.`;
     if (!confirm(msg)) return;
     occupato(null, async () => {
       const salvato = await salva();
@@ -1506,7 +1585,21 @@ async function moduloPacco(id) {
       toast('Spedizione confermata');
       if (!id) location.hash = `#/pacco/${salvato.id}`; else moduloPacco(id);
     });
-  });
+  };
+  $('#spedisci')?.addEventListener('click', spedisci);
+  // Cambio di stato: prima si salvano le modifiche del modulo, poi si aggiorna lo stato.
+  form.querySelectorAll('[data-stato]').forEach(b => b.addEventListener('click', () => {
+    const nuovo = b.dataset.stato;
+    if (nuovo === 'spedito' && !spedito) { spedisci(); return; }
+    if (!confermaRettifica()) return;
+    const s = STATI_PACCO.find(x => x.k === nuovo);
+    occupato(null, async () => {
+      await salva();
+      await api(`/api/packages/${id}/status`, json('POST', { status: nuovo, date: oggi() }));
+      toast(`Stato: ${s.label.toLowerCase()}`);
+      moduloPacco(id);
+    });
+  }));
   $('#elimina-pacco')?.addEventListener('click', () => {
     if (!confirm(`Eliminare il pacco n. ${id}? I pezzi tornano disponibili (non più prenotati).`)) return;
     occupato(null, async () => {
@@ -1515,6 +1608,99 @@ async function moduloPacco(id) {
       location.hash = '#/pacchi';
     });
   });
+
+  if (!p) return;
+  // Pagamenti e note si salvano subito, senza toccare le modifiche non salvate del modulo.
+  const pag = $('#pagamenti');
+  const registraPagamento = async () => {
+    const d = {
+      date: $('#pag-data').value, amount: $('#pag-importo').value,
+      kind: $('#pag-tipo').value, note: $('#pag-nota').value,
+    };
+    if (!Number(String(d.amount).replace(',', '.'))) { toast('Indica l\'importo del pagamento.', 'errore'); return; }
+    try {
+      renderPagamenti(await api(`/api/packages/${id}/payments`, json('POST', d)));
+      toast('Pagamento registrato');
+    } catch (err) { toast(err.message, 'errore'); }
+  };
+  pag.addEventListener('click', async e => {
+    if (e.target.closest('#registra-pagamento')) { registraPagamento(); return; }
+    const del = e.target.closest('[data-del-pagamento]');
+    if (!del || !confirm('Eliminare questo pagamento?')) return;
+    try { renderPagamenti(await api(`/api/package-payments/${del.dataset.delPagamento}`, { method: 'DELETE' })); }
+    catch (err) { toast(err.message, 'errore'); }
+  });
+  pag.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); registraPagamento(); }
+  });
+  pag.addEventListener('change', e => {
+    // Scegliendo «saldo» l'importo proposto è quanto resta da pagare.
+    if (e.target.id !== 'pag-tipo' || e.target.value !== 'saldo') return;
+    const imp = $('#pag-importo');
+    const resto = Number(pag.dataset.resto);
+    if (!imp.value && resto > 0) imp.value = resto;
+  });
+
+  $('#aggiungi-nota-pacco').addEventListener('click', async () => {
+    const ta = $('#nuova-nota-pacco');
+    const testo = ta.value.trim();
+    if (!testo) { toast('Scrivi il testo della nota.', 'errore'); return; }
+    try {
+      renderNotePacco(await api(`/api/packages/${id}/notes`, json('POST', { text: testo })));
+      ta.value = '';
+      toast('Nota aggiunta');
+    } catch (err) { toast(err.message, 'errore'); }
+  });
+  $('#note-pacco').addEventListener('click', async e => {
+    const del = e.target.closest('[data-del-nota-pacco]');
+    if (!del || !confirm('Eliminare questa nota?')) return;
+    try { renderNotePacco(await api(`/api/package-notes/${del.dataset.delNotaPacco}`, { method: 'DELETE' })); }
+    catch (err) { toast(err.message, 'errore'); }
+  });
+}
+
+function renderPagamenti(p) {
+  const box = $('#pagamenti');
+  if (!box) return;
+  box.dataset.resto = p.remaining;
+  const stato = p.remaining > 0 ? `<strong class="da-pagare">${euro(p.remaining)}</strong>`
+    : p.remaining < 0 ? `<strong>${euro(-p.remaining)}</strong>` : `<strong class="saldato">${euro(0)}</strong>`;
+  box.innerHTML = `
+    <h2>Pagamenti</h2>
+    <dl class="kv pag-riepilogo">
+      <dt>Totale pacco</dt><dd>${euro(p.total)}</dd>
+      <dt>Pagato</dt><dd>${euro(p.paid)}</dd>
+      <dt>${p.remaining < 0 ? 'Pagato in più' : 'Da pagare'}</dt><dd>${stato}${p.remaining === 0 && p.total > 0 ? ' <span class="pill box">Saldato</span>' : ''}</dd>
+    </dl>
+    ${p.payments.length ? `<ul class="pag-lista">${p.payments.map(x => `
+      <li>
+        <span class="muted small">${dataIt(x.date)}</span>
+        <span class="pill ${x.kind === 'saldo' ? 'box' : ''}">${x.kind === 'saldo' ? 'Saldo' : 'Acconto'}</span>
+        <span class="pag-nota">${esc(x.note)}</span>
+        <strong class="price">${euro(x.amount)}</strong>
+        <button type="button" class="x-btn" data-del-pagamento="${x.id}" aria-label="Elimina il pagamento del ${dataIt(x.date)}">×</button>
+      </li>`).join('')}</ul>` : '<p class="muted">Nessun pagamento registrato.</p>'}
+    <div class="pag-nuovo">
+      <label class="field">Data<input id="pag-data" type="date" value="${oggi()}"></label>
+      <label class="field">Importo (€)<input id="pag-importo" type="number" inputmode="decimal" step="any" min="0"></label>
+      <label class="field">Tipo
+        <select id="pag-tipo" class="select"><option value="acconto">Acconto</option><option value="saldo">Saldo</option></select>
+      </label>
+      <label class="field pag-nota-campo">Nota<input id="pag-nota" type="text" maxlength="500" autocomplete="off" placeholder="es. bonifico, PayPal, contanti"></label>
+      <button type="button" class="btn primary small" id="registra-pagamento">Registra</button>
+    </div>
+    ${p.remaining > 0 ? '<p class="hint">Scegliendo «Saldo» l\'importo viene proposto pari a quanto resta da pagare.</p>' : ''}`;
+}
+
+function renderNotePacco(p) {
+  const box = $('#note-pacco');
+  if (!box) return;
+  box.innerHTML = p.log.length
+    ? `<ul class="notes">${p.log.map(n => `
+        <li class="note"><p>${esc(n.text)}</p>
+          <footer><span>${dataOra(n.created_at)}</span><button class="del" type="button" data-del-nota-pacco="${n.id}">Elimina</button></footer>
+        </li>`).join('')}</ul>`
+    : '<p class="muted" style="margin-bottom:14px">Nessuna nota.</p>';
 }
 
 const voceDaPezzo = it => ({
@@ -1535,17 +1721,16 @@ function renderPezziPacco(spedito) {
     return;
   }
   box.innerHTML = `<ul class="pacco-lista">${paccoPezzi.map((i, n) => `
-    <li>
+    <li${spedito ? ' class="spedito"' : ''}>
       <a class="thumb-sm" href="#/pezzo/${i.id}">${i.photo ? `<img src="${esc(i.photo)}" alt="" loading="lazy">` : '🏺'}</a>
       <span class="cinfo">
         <strong>${esc(i.name)}</strong>
         <span class="muted small">${[i.brand, i.collection, i.colour].filter(Boolean).map(esc).join(' · ')}${i.estimate != null ? ` · stima ${euro(i.estimate)}` : ''}</span>
+        ${i.original_price != null ? `<span class="rettificato small">Rettificato: era ${euro(i.original_price)}</span>` : ''}
       </span>
-      ${spedito
-        ? `<span class="price">${i.price === '' || i.price == null ? '?' : euro(i.price)}</span>`
-        : `<label class="prezzo-pacco"><span class="sr-only">Prezzo di tentata vendita di ${esc(i.name)}</span>
-             <input type="number" inputmode="decimal" step="any" min="0" placeholder="Prezzo" data-prezzo="${n}" value="${esc(i.price)}">€</label>
-           <button type="button" class="x-btn" data-togli-pezzo="${n}" aria-label="Togli ${esc(i.name)} dal pacco">×</button>`}
+      <label class="prezzo-pacco"><span class="sr-only">${spedito ? 'Prezzo di vendita' : 'Prezzo di tentata vendita'} di ${esc(i.name)}</span>
+        <input type="number" inputmode="decimal" step="any" min="0" placeholder="Prezzo" data-prezzo="${n}" value="${esc(i.price)}">€</label>
+      ${spedito ? '' : `<button type="button" class="x-btn" data-togli-pezzo="${n}" aria-label="Togli ${esc(i.name)} dal pacco">×</button>`}
     </li>`).join('')}</ul>
     <div class="pacco-totale"><span>Totale</span><strong id="pacco-totale"></strong></div>`;
   aggiornaTotalePacco();
@@ -2475,5 +2660,13 @@ async function logout() {
 
 /* ---------- avvio ---------- */
 $('#esci').addEventListener('click', logout);
+// Versione nella barra in alto (tag git dell'ultimo commit o id ridotto).
+fetch('/api/version').then(r => r.json()).then(({ version }) => {
+  const el = $('#versione');
+  if (!version || !el) return;
+  el.textContent = version;
+  el.hidden = false;
+}).catch(() => {});
+
 window.addEventListener('hashchange', route);
 route();

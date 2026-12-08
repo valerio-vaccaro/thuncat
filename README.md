@@ -15,6 +15,7 @@ Backend in **Flask** + **SQLite**, interfaccia mobile-first in italiano.
 - **Backup**: nel Riepilogo, "Scarica backup (ZIP)" esporta tutti i tuoi pezzi con stime, note e foto. "Ripristina da ZIP" aggiunge i pezzi di un backup a quelli esistenti (non cancella nulla).
 - **Suggerimenti**: nomi, colori e collezioni già usati; digitando un nome noto vengono compilati collezione e colore se vuoti.
 - **Storico delle stime**: ogni cambio di prezzo o data aggiunge una voce.
+- **Pacchi**: ogni pacco può avere un **nome** e segue gli stati *In preparazione → Preparato → Spedito → Ricevuto → Controllato* (la spedizione segna i pezzi come venduti e non si torna indietro). Dopo la spedizione si possono **rettificare i prezzi** (es. arrivo danneggiato): la vendita si aggiorna, il prezzo originale resta visibile e la rettifica viene annotata. Ogni pacco ha **note** con data e ora, **pagamenti** (data, importo, tipo acconto/saldo, nota) con il calcolo di quanto resta da pagare, e il pulsante **Scarica nota** che produce un file di testo con contenuto, prezzi, stato, pagamenti e note.
 - **Riepilogo**: valore stimato, costo della collezione, incassi, margine sui venduti, i pezzi più preziosi e il totale per collezione.
 
 ## Struttura
@@ -127,9 +128,16 @@ python manage.py adotta mario        # assegna a un profilo i pezzi creati prima
 | GET/POST | `/api/packages` | Elenco / creazione dei pacchi (prenotazioni) |
 | GET/PUT/DELETE | `/api/packages/<id>` | Dettaglio, modifica, eliminazione di un pacco non spedito |
 | POST | `/api/packages/<id>/ship` | Conferma la spedizione: i pezzi diventano venduti al prezzo del pacco |
+| POST | `/api/packages/<id>/status` | Cambia stato (`{status, date}`): preparazione, preparato, ricevuto, controllato |
+| POST | `/api/packages/<id>/payments` | Registra un pagamento (`{date, amount, kind: acconto\|saldo, note}`) |
+| DELETE | `/api/package-payments/<id>` | Elimina un pagamento |
+| POST | `/api/packages/<id>/notes` | Aggiunge una nota al pacco (`{text}`) |
+| DELETE | `/api/package-notes/<id>` | Elimina una nota del pacco |
+| GET | `/api/packages/<id>/nota` | Scarica la nota del pacco (testo) |
 | POST | `/api/register` | Registrazione (profilo disabilitato) |
 | POST | `/api/login` | Accesso (`ricordami` per il cookie persistente) |
 | POST | `/api/logout` | Chiude la sessione |
+| GET | `/api/version` | Versione mostrata nella barra: tag git dell'ultimo commit, altrimenti id ridotto (calcolata all'avvio) |
 | GET | `/api/me` | Utente corrente (401 se non autenticato) |
 | POST | `/api/items/<id>/notes` | Aggiunge una nota (JSON `{text}`) |
 | DELETE | `/api/notes/<id>` | Elimina una nota |
