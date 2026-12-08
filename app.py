@@ -6,6 +6,7 @@ finché un amministratore non li abilita con manage.py.
 """
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
@@ -29,6 +30,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import inpost
 from nota_pdf import package_pdf
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -37,6 +39,13 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 DB_PATH = BASE_DIR / "catalogo.db"
 SECRET_PATH = BASE_DIR / ".secret_key"
 MAX_PHOTO_SIDE = 1600
+# Miniature per liste e griglie: WebP piccole, create alla prima richiesta e conservate su disco.
+THUMB_DIR = UPLOAD_DIR / "miniature"
+THUMB_SIDE = 480
+# Compressione gzip delle risposte testuali (le foto JPEG/WebP sono già compresse).
+GZIP_TYPES = ("application/json", "text/html", "text/css", "text/javascript", "application/javascript",
+              "image/svg+xml", "application/manifest+json")
+GZIP_MIN_BYTES = 1024
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 MIN_PASSWORD = 8
 MAX_REQUEST_MB = 30          # foto e moduli (le foto sono già ridimensionate nel browser)
@@ -173,7 +182,9 @@ CREATE TABLE IF NOT EXISTS packages (
     locker         TEXT,              -- nome/codice del locker o punto di ritiro, se presente
     phone          TEXT,
     email          TEXT,
-    notes          TEXT
+    notes          TEXT,
+    discount       REAL,              -- sconto assoluto in euro sul totale dei pezzi
+    shipping_cost  REAL               -- spese di spedizione forfettarie addebitate
 );
 CREATE TABLE IF NOT EXISTS package_items (
     package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
@@ -196,6 +207,14 @@ CREATE TABLE IF NOT EXISTS package_notes (
     package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
     text       TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS package_tracking (
+    package_id   INTEGER PRIMARY KEY REFERENCES packages(id) ON DELETE CASCADE,
+    tracking     TEXT NOT NULL,       -- numero a cui si riferiscono i dati (se cambia, i dati non valgono più)
+    data         TEXT,                -- JSON scaricato dal vettore all'ultimo tentativo riuscito
+    fetched_at   TEXT,                -- quando è stato scaricato `data`
+    attempted_at TEXT,                -- ultimo tentativo, riuscito o no
+    error        TEXT                 -- errore dell'ultimo tentativo (NULL se è riuscito)
 );
 CREATE INDEX IF NOT EXISTS idx_payments_package ON package_payments(package_id);
 CREATE INDEX IF NOT EXISTS idx_pnotes_package ON package_notes(package_id);
@@ -249,6 +268,9 @@ def init_db() -> None:
         for col in ("name", "received_on", "checked_on"):
             if col not in pcols:
                 conn.execute(f"ALTER TABLE packages ADD COLUMN {col} TEXT")
+        for col in ("discount", "shipping_cost"):
+            if col not in pcols:
+                conn.execute(f"ALTER TABLE packages ADD COLUMN {col} REAL")
         picols = {r[1] for r in conn.execute("PRAGMA table_info(package_items)")}
         if "original_price" not in picols:
             conn.execute("ALTER TABLE package_items ADD COLUMN original_price REAL")
@@ -361,6 +383,25 @@ def security_headers(resp):
         h.setdefault("Strict-Transport-Security", "max-age=31536000")
     if request.path.startswith("/api/") or request.path.startswith("/uploads/"):
         h.setdefault("Cache-Control", "no-store")  # dati personali: niente cache condivise
+    return _gzip(resp)
+
+
+def _gzip(resp):
+    """Comprime le risposte testuali se il browser lo accetta: meno dati da scaricare, specie da cellulare."""
+    if (resp.status_code != 200 or "Content-Encoding" in resp.headers or resp.mimetype not in GZIP_TYPES
+            or "gzip" not in request.headers.get("Accept-Encoding", "").lower()):
+        return resp
+    resp.direct_passthrough = False  # file statici: si legge il contenuto per comprimerlo
+    dati = resp.get_data()
+    if len(dati) < GZIP_MIN_BYTES:
+        return resp
+    resp.set_data(gzip.compress(dati, compresslevel=6))
+    resp.headers["Content-Encoding"] = "gzip"
+    resp.vary.add("Accept-Encoding")
+    if resp.headers.get("ETag"):  # la versione compressa è un'altra rappresentazione
+        etag, debole = resp.get_etag()
+        if etag:
+            resp.set_etag(etag + "-gz", weak=debole)
     return resp
 
 
@@ -662,6 +703,29 @@ def _save_photo(upload) -> str:
 
 def _delete_file(filename: str) -> None:
     (UPLOAD_DIR / filename).unlink(missing_ok=True)
+    _thumb_path(filename).unlink(missing_ok=True)
+
+
+def _thumb_path(filename: str) -> Path:
+    return THUMB_DIR / f"{Path(filename).stem}.webp"
+
+
+def _thumb(filename: str) -> Path | None:
+    """Miniatura WebP della foto, creata se manca. None se la foto originale non si legge."""
+    dest = _thumb_path(filename)
+    if dest.is_file():
+        return dest
+    try:
+        with Image.open(UPLOAD_DIR / filename) as img:
+            img = img.convert("RGB")
+            img.thumbnail((THUMB_SIDE, THUMB_SIDE))
+            THUMB_DIR.mkdir(mode=0o700, exist_ok=True)
+            tmp = dest.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            img.save(tmp, "WEBP", quality=72, method=4)
+        tmp.replace(dest)  # rinomina atomica: due richieste insieme non lasciano file a metà
+    except (OSError, Image.DecompressionBombError):
+        return None
+    return dest
 
 
 # ---------- salvataggio ----------
@@ -778,9 +842,15 @@ def uploads(filename: str):
            WHERE p.filename = ? AND i.user_id = ?""", (filename, g.user["id"])).fetchone()
     if owned is None:
         abort(404, description="Foto non trovata.")
-    resp = send_from_directory(UPLOAD_DIR, filename)
+    # ?m=1: miniatura per liste e griglie (se non si riesce a crearla si manda la foto intera).
+    mini = _thumb(owned["filename"]) if request.args.get("m") else None
+    resp = (send_file(mini, mimetype="image/webp") if mini
+            else send_from_directory(UPLOAD_DIR, owned["filename"]))
+    # Il nome della foto non cambia mai (una foto modificata ne ha uno nuovo): il browser può tenerla a lungo.
+    resp.cache_control.no_cache = None  # send_file lo imposta: obbligherebbe a ricontrollare ogni volta
     resp.cache_control.private = True
-    resp.cache_control.max_age = 86400
+    resp.cache_control.max_age = 365 * 86400
+    resp.cache_control.immutable = True
     return resp
 
 
@@ -1047,6 +1117,7 @@ PACKAGE_TEXT = ("name", "carrier", "tracking", "recipient_name", "address", "loc
 PACKAGE_NUM = (("height_cm", "Altezza"), ("width_cm", "Larghezza"), ("depth_cm", "Profondità"), ("weight_g", "Peso"))
 # Stati del pacco, in ordine. In «preparazione» i pezzi restano in collezione (legati al pacco), in «preparato»
 # sono prenotati e in archivio, da «spedito» in poi sono venduti (sempre in archivio).
+PACKAGE_MONEY = ("discount", "shipping_cost")  # sconto assoluto e spese di spedizione forfettarie
 PACKAGE_STATUSES = ("preparazione", "preparato", "spedito", "ricevuto", "controllato")
 STATUS_LABELS = {"preparazione": "In preparazione", "preparato": "Preparato", "spedito": "Spedito",
                  "ricevuto": "Ricevuto", "controllato": "Controllato"}
@@ -1078,10 +1149,11 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
             "photo": f"/uploads/{foto['filename']}" if foto else None,
         })
     out = {k: row[k] for k in ("id", "created_on", "shipped_on", "received_on", "checked_on", "status",
-                               *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM))}
+                               *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
     out["shipped"] = row["shipped_on"] is not None
     out["items"] = items
-    out["total"] = round(sum(i["price"] or 0 for i in items), 2)
+    out["items_total"] = round(sum(i["price"] or 0 for i in items), 2)
+    out["total"] = round(out["items_total"] - (row["discount"] or 0) + (row["shipping_cost"] or 0), 2)
     out["payments"] = [dict(r) for r in db.execute(
         "SELECT id, date, amount, kind, note FROM package_payments WHERE package_id = ? ORDER BY date, id",
         (row["id"],))]
@@ -1089,7 +1161,26 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     out["remaining"] = round(out["total"] - out["paid"], 2)
     out["log"] = [dict(r) for r in db.execute(
         "SELECT id, text, created_at FROM package_notes WHERE package_id = ? ORDER BY id DESC", (row["id"],))]
+    out["inpost"] = _is_inpost(row)
+    out["tracking_info"] = _tracking_out(db, row)
     return out
+
+
+def _is_inpost(row) -> bool:
+    return "inpost" in (row["carrier"] or "").lower().replace(" ", "")
+
+
+def _tracking_out(db: sqlite3.Connection, row) -> dict | None:
+    """Ultimo tracciamento scaricato, se riguarda il numero di tracking attuale del pacco."""
+    t = db.execute("SELECT * FROM package_tracking WHERE package_id = ?", (row["id"],)).fetchone()
+    if t is None or t["tracking"] != inpost.numero_valido(row["tracking"]):
+        return None
+    try:
+        dati = json.loads(t["data"]) if t["data"] else None
+    except ValueError:
+        dati = None
+    return {"fetched_at": t["fetched_at"], "attempted_at": t["attempted_at"], "error": t["error"],
+            **(inpost.riassunto(dati) or {})}
 
 
 def _euro_txt(n) -> str:
@@ -1144,6 +1235,7 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     values = {k: _text(data.get(k)) for k in PACKAGE_TEXT}
     values["email"] = email
     values.update({k: _number(data.get(k), etichetta) for k, etichetta in PACKAGE_NUM})
+    values.update({k: _money(data.get(k)) for k in PACKAGE_MONEY})
     created_on = _date(data.get("created_on"))
     row = _fetch_package(db, pid) if pid is not None else None
     shipped = row is not None and row["shipped_on"] is not None
@@ -1373,14 +1465,70 @@ def _data_txt(s: str | None) -> str:
         return s
 
 
+TRACKING_MIN_SECONDI = 30  # tra due scaricamenti dello stesso pacco
+
+
+@app.post("/api/packages/<int:pid>/tracking")
+@login_required
+def package_tracking(pid: int):
+    """Scarica da InPost lo stato della spedizione e lo conserva con la data dello scaricamento."""
+    db = get_db()
+    row = _fetch_package(db, pid)
+    if not _is_inpost(row):
+        abort(400, description="Il tracciamento automatico è disponibile solo per le spedizioni InPost.")
+    numero = inpost.numero_valido(row["tracking"])
+    if not numero:
+        abort(400, description="Numero di tracking mancante o non valido: salva prima il pacco con il tracking.")
+    prec = db.execute("SELECT * FROM package_tracking WHERE package_id = ?", (pid,)).fetchone()
+    adesso = datetime.now()
+    if prec and prec["tracking"] == numero and prec["attempted_at"]:
+        try:
+            trascorsi = (adesso - datetime.fromisoformat(prec["attempted_at"])).total_seconds()
+        except ValueError:
+            trascorsi = TRACKING_MIN_SECONDI
+        if 0 <= trascorsi < TRACKING_MIN_SECONDI:
+            return jsonify(_package_out(db, row))  # appena scaricato: si restituisce quello salvato
+    quando = adesso.isoformat(timespec="seconds")
+    # I dati di un numero diverso non valgono più; quelli dello stesso numero restano se il tentativo fallisce.
+    stessi = prec is not None and prec["tracking"] == numero
+    try:
+        dati = inpost.scarica(numero)
+    except inpost.ErroreTracking as e:
+        db.execute("""INSERT INTO package_tracking (package_id, tracking, data, fetched_at, attempted_at, error)
+                      VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT(package_id) DO UPDATE SET tracking = excluded.tracking, data = excluded.data,
+                        fetched_at = excluded.fetched_at, attempted_at = excluded.attempted_at, error = excluded.error""",
+                   (pid, numero, prec["data"] if stessi else None, prec["fetched_at"] if stessi else None, quando, str(e)))
+        db.commit()
+        out = _package_out(db, row)
+        out["tracking_error"] = str(e)
+        return jsonify(out)
+    try:
+        vecchio = inpost.riassunto(json.loads(prec["data"])) if stessi and prec["data"] else None
+    except ValueError:
+        vecchio = None
+    nuovo = inpost.riassunto(dati)
+    db.execute("""INSERT INTO package_tracking (package_id, tracking, data, fetched_at, attempted_at, error)
+                  VALUES (?, ?, ?, ?, ?, NULL)
+                  ON CONFLICT(package_id) DO UPDATE SET tracking = excluded.tracking, data = excluded.data,
+                    fetched_at = excluded.fetched_at, attempted_at = excluded.attempted_at, error = NULL""",
+               (pid, numero, json.dumps(dati, ensure_ascii=False), quando, quando))
+    if nuovo and nuovo["status"] and (vecchio is None or vecchio["status"] != nuovo["status"]):
+        _add_package_note(db, pid, f"InPost: {nuovo['label']}")
+    db.commit()
+    return jsonify(_package_out(db, row))
+
+
 @app.get("/api/packages/<int:pid>/nota")
 @login_required
 def package_note_download(pid: int):
     db = get_db()
     p = _package_out(db, _fetch_package(db, pid))
-    pdf = package_pdf(p, UPLOAD_DIR, PACKAGE_STATUSES, STATUS_LABELS)
+    # ?blocco=1: nota senza i prezzi dei singoli pezzi, sconto e spedizione, solo con il totale a blocco.
+    a_blocco = request.args.get("blocco", "").lower() in ("1", "true", "si", "sì")
+    pdf = package_pdf(p, UPLOAD_DIR, PACKAGE_STATUSES, STATUS_LABELS, a_blocco=a_blocco)
     return send_file(io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
-                     download_name=f"pacco-{pid}-{date.today().isoformat()}.pdf")
+                     download_name=f"pacco-{pid}{'-blocco' if a_blocco else ''}-{date.today().isoformat()}.pdf")
 
 
 # ---------- backup (ZIP: dati in backup.json, foto in foto/) ----------
@@ -1420,7 +1568,7 @@ def backup_download():
         pacchi = []
         for r in db.execute("SELECT * FROM packages WHERE user_id = ? ORDER BY id", (g.user["id"],)):
             pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on",
-                                       *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM))}
+                                       *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
             pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"], "original_price": v["original_price"]}
                               for v in db.execute("""SELECT item_id, price, original_price FROM package_items
                                                      WHERE package_id = ? ORDER BY position""", (r["id"],))]
@@ -1429,6 +1577,10 @@ def backup_download():
                 (r["id"],))]
             pacco["note"] = [dict(v) for v in db.execute(
                 "SELECT text, created_at FROM package_notes WHERE package_id = ? ORDER BY id", (r["id"],))]
+            t = db.execute("SELECT tracking, data, fetched_at, attempted_at, error FROM package_tracking "
+                           "WHERE package_id = ?", (r["id"],)).fetchone()
+            if t:
+                pacco["tracciamento"] = dict(t)
             pacchi.append(pacco)
         manifest = {"versione": BACKUP_VERSION,
                     "creato": datetime.now().isoformat(timespec="seconds"),
@@ -1456,6 +1608,38 @@ def restore_limit():
     # Solo il ripristino del backup può superare il limite normale per richiesta.
     if request.endpoint == "backup_restore":
         request.max_content_length = MAX_RESTORE_MB * 1024 * 1024
+
+
+FRASE_CANCELLAZIONE = "SONO SICURO DI QUELLO CHE FACCIO"
+
+
+@app.post("/api/wipe")
+@login_required
+def wipe_all():
+    """Cancella tutti i dati del profilo (pezzi, foto, pacchi, etichette). Il profilo resta.
+
+    Serve la frase di conferma digitata esattamente: il controllo è qui, non solo nel browser.
+    """
+    data = request.get_json(silent=True) or {}
+    if str(data.get("conferma", "")).strip() != FRASE_CANCELLAZIONE:
+        abort(400, description=f"Per cancellare tutto digita esattamente: {FRASE_CANCELLAZIONE}")
+    db = get_db()
+    uid = g.user["id"]
+    foto = [r["filename"] for r in db.execute(
+        "SELECT p.filename FROM photos p JOIN items i ON i.id = p.item_id WHERE i.user_id = ?", (uid,))]
+    try:
+        # I vincoli ON DELETE CASCADE tolgono pezzi dei pacchi, pagamenti, note, tracciamenti, stime, foto ed etichette.
+        pacchi = db.execute("DELETE FROM packages WHERE user_id = ?", (uid,)).rowcount
+        pezzi = db.execute("DELETE FROM items WHERE user_id = ?", (uid,)).rowcount
+        db.execute("DELETE FROM tags WHERE user_id = ?", (uid,))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    for filename in foto:  # i file solo dopo il commit: se il database fallisce, le foto restano
+        _delete_file(filename)
+    app.logger.warning("Profilo %s: cancellati tutti i dati (%d pezzi, %d pacchi)", g.user["username"], pezzi, pacchi)
+    return jsonify({"pezzi": pezzi, "pacchi": pacchi, "foto": len(foto)})
 
 
 @app.post("/api/backup/restore")
@@ -1592,8 +1776,16 @@ def backup_restore():
                                    (pid, text[:MAX_NOTE], _text(n.get("created_at"))))
                 campi = {k: _text(pk.get(k)) for k in PACKAGE_TEXT}
                 campi.update({k: _number(pk.get(k), e) for k, e in PACKAGE_NUM})
+                campi.update({k: _money(pk.get(k)) for k in PACKAGE_MONEY})
                 db.execute(f"UPDATE packages SET {', '.join(f'{k} = ?' for k in campi)} WHERE id = ?",
                            (*campi.values(), pid))
+                tr = pk.get("tracciamento")
+                if isinstance(tr, dict) and inpost.numero_valido(tr.get("tracking")):
+                    db.execute("""INSERT OR REPLACE INTO package_tracking
+                                  (package_id, tracking, data, fetched_at, attempted_at, error) VALUES (?, ?, ?, ?, ?, ?)""",
+                               (pid, inpost.numero_valido(tr.get("tracking")),
+                                *(tr.get(k) if isinstance(tr.get(k), str) else None
+                                  for k in ("data", "fetched_at", "attempted_at", "error"))))
                 for pos, v in enumerate(pk.get("pezzi") or []):
                     nuovo = nuovi_id.get(v.get("id")) if isinstance(v, dict) else None
                     if nuovo is not None:

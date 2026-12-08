@@ -225,8 +225,11 @@ def _campi(coppie: list[tuple[str, object]], st: dict, vuoto: str) -> list:
     return [t]
 
 
-def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: dict) -> bytes:
-    """PDF del pacco `p` (come lo restituisce _package_out)."""
+def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: dict, a_blocco: bool = False) -> bytes:
+    """PDF del pacco `p` (come lo restituisce _package_out).
+
+    Con `a_blocco` la nota non mostra i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale.
+    """
     st = _stili()
     titolo = f"Pacco n. {p['id']}"
     generato = datetime.now(FUSO).strftime("%d/%m/%Y alle %H:%M")
@@ -312,10 +315,21 @@ def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: d
             info = [Paragraph(_t(i["name"]), st["name"])]
             if dettagli:
                 info.append(Paragraph(_t(dettagli), st["small"]))
-            prezzo = [Paragraph(_euro(i["price"]) if i["price"] is not None else "senza prezzo", st["price"])]
-            if i.get("original_price") is not None:
-                prezzo.append(Paragraph(f"rettificato, era {_euro(i['original_price'])}", st["price_small"]))
+            prezzo: list = []
+            if not a_blocco:
+                prezzo.append(Paragraph(_euro(i["price"]) if i["price"] is not None else "senza prezzo", st["price"]))
+                if i.get("original_price") is not None:
+                    prezzo.append(Paragraph(f"rettificato, era {_euro(i['original_price'])}", st["price_small"]))
             righe.append([foto or _Segnaposto(), info, prezzo])
+        n_pezzi = len(righe)
+        # Righe di riepilogo: subtotale, sconto e spedizione solo se presenti e se la nota non è a blocco.
+        sconto, spedizione = p.get("discount") or 0, p.get("shipping_cost") or 0
+        if not a_blocco and (sconto or spedizione):
+            righe.append(["", Paragraph("Totale pezzi", st["right"]), Paragraph(_euro(p["items_total"]), st["right"])])
+            if sconto:
+                righe.append(["", Paragraph("Sconto", st["right"]), Paragraph(_euro(-sconto), st["right"])])
+            if spedizione:
+                righe.append(["", Paragraph("Spedizione", st["right"]), Paragraph(_euro(spedizione), st["right"])])
         righe.append(["", Paragraph("Totale", st["right_bold"]),
                       Paragraph(_euro(p["total"]), ParagraphStyle("tot", parent=st["price"], fontSize=13, leading=16))])
         col_prezzo = 34 * mm
@@ -325,12 +339,18 @@ def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: d
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("LEFTPADDING", (0, 0), (-1, -1), 3 * mm), ("RIGHTPADDING", (0, 0), (-1, -1), 3 * mm),
             ("TOPPADDING", (0, 0), (-1, -1), 2.5 * mm), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5 * mm),
-            ("LINEBELOW", (0, 0), (-1, -3), .5, LINE),
             ("ALIGN", (0, 0), (0, -1), "CENTER"),
-            ("LINEABOVE", (0, -1), (-1, -1), 1.2, BRAND),
-            ("BACKGROUND", (0, -1), (-1, -1), SURFACE),
+            ("LINEABOVE", (0, n_pezzi), (-1, n_pezzi), 1.2, BRAND),
+            ("BACKGROUND", (0, n_pezzi), (-1, -1), SURFACE),
+            ("TOPPADDING", (0, n_pezzi), (-1, -2), 1.2 * mm), ("BOTTOMPADDING", (0, n_pezzi), (-1, -2), 1.2 * mm),
         ]
-        stile += [("BACKGROUND", (0, r), (-1, r), SURFACE) for r in range(0, len(righe) - 1, 2)]
+        if n_pezzi > 1:  # separatori fra i pezzi (indici positivi: -1 indicherebbe l'ultima riga)
+            stile.append(("LINEBELOW", (0, 0), (-1, n_pezzi - 2), .5, LINE))
+        if len(righe) - n_pezzi > 1:  # totale separato dalle righe di dettaglio
+            stile.append(("LINEABOVE", (1, -1), (-1, -1), .6, LINE))
+        if a_blocco:  # senza colonna dei prezzi: il nome occupa anche quello spazio
+            stile += [("SPAN", (1, r), (2, r)) for r in range(n_pezzi)]
+        stile += [("BACKGROUND", (0, r), (-1, r), SURFACE) for r in range(0, n_pezzi, 2)]
         t.setStyle(TableStyle(stile))
         s.append(t)
     else:

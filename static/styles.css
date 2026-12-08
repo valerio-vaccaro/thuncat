@@ -518,6 +518,29 @@ input[type="tel"], input[type="email"] {
 .x-btn:hover { color: var(--danger); border-color: var(--danger); }
 .pacco-totale { display: flex; justify-content: space-between; align-items: baseline; padding: 12px 8px 0; font-size: 1rem; }
 .pacco-totale strong { font-family: var(--serif); font-size: 1.3rem; color: var(--brand); }
+.pacco-extra { margin-top: 14px; }
+.zona-pericolo { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--danger); border-radius: 12px; }
+.zona-pericolo h3 { margin: 0 0 6px; color: var(--danger); font-size: 1rem; }
+.zona-pericolo .btn { margin-top: 10px; }
+.frase-conferma { color: var(--danger); letter-spacing: .02em; user-select: all; }
+.paginazione { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin: 18px 0 8px; }
+.paginazione:empty { display: none; }
+.per-pagina { display: flex; align-items: center; gap: 8px; }
+.per-pagina .select { width: auto; padding-top: 6px; padding-bottom: 6px; }
+.pag-numeri { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pag-numeri .chip { min-width: 38px; justify-content: center; }
+.pag-numeri .chip:disabled { opacity: .4; cursor: default; }
+.pag-salto { color: var(--muted); padding: 0 2px; }
+.tracking { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.tracking-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.tracking-head .hint { margin: 0; }
+.tracking .badge { margin-left: 8px; }
+.tr-stato.finale { background: var(--sold-soft, #e1efe6); color: var(--sold, #3c6e52); }
+.tracking-eventi { list-style: none; margin: 10px 0 0; padding: 0 0 0 14px; border-left: 2px solid var(--line); display: grid; gap: 6px; }
+.tracking-eventi li:first-child > span:nth-child(2) { font-weight: 600; }
+.pacchi-stati { margin: 12px 0 10px; }
+.pacchi-filtri { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.pacchi-sommario { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 8px; }
 @media (max-width: 480px) {
   .pacco-lista li { grid-template-columns: auto 1fr auto; }
   .pacco-lista .prezzo-pacco { grid-column: 2; }
@@ -929,7 +952,7 @@ body.no-scroll { overflow: hidden; }
 }
 .pacco-lista li.spedito { grid-template-columns: auto 1fr auto; }
 @media (max-width: 480px) {
-  .form-bar #scarica-nota { flex: 1; min-width: 0; text-align: center; }
+  .form-bar .scarica-nota { flex: 1; min-width: 0; text-align: center; }
 }
 
 /* ---------- etichette dei pezzi ---------- */

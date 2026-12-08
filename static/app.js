@@ -22,6 +22,8 @@ const misureTesto = it => {
   }
   return parti.join(' · ');
 };
+// Miniatura leggera di una foto (per liste e griglie); la foto intera resta per dettaglio, zoom e modifica.
+const mini = url => url ? `${url}${url.includes('?') ? '&' : '?'}m=1` : url;
 const dataOra = s => s ? new Date(s.replace(' ', 'T')).toLocaleString('it-IT', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
 
 const ICON = {
@@ -60,7 +62,17 @@ const state = {
   removedPhotoIds: [],  // id delle foto da eliminare al salvataggio
   pendingPhotos: [],    // Blob delle foto nuove
   previewUrls: [],
+  pagina: 1,            // pagina della collezione/archivio
+  firmaPagina: '',      // vista e filtri a cui si riferisce `pagina`: se cambiano si torna alla prima
 };
+
+// Pezzi per pagina nella collezione: scelta ricordata nel browser (0 = tutti).
+const PER_PAGINA_SCELTE = [25, 50, 100, 200, 0];
+let perPagina = 100;
+try {
+  const v = Number(localStorage.getItem('perPagina'));
+  if (localStorage.getItem('perPagina') !== null && PER_PAGINA_SCELTE.includes(v)) perPagina = v;
+} catch { /* ignora */ }
 
 // I filtri dell'elenco restano salvati per la sessione del browser.
 const CHIAVI_FILTRI = ['q', 'brand', 'coll', 'colore', 'nome', 'tags', 'tagModo'];
@@ -174,8 +186,23 @@ async function lista(filtro) {
     </div>
     <div id="filtri-bar" class="filtri-bar" role="toolbar" aria-label="Filtri"></div>
     <div id="filtro-pannello" class="filtro-pannello" hidden></div>
-    <div id="griglia" class="grid"><div class="loading">Caricamento…</div></div>`);
+    <div id="griglia" class="grid"><div class="loading">Caricamento…</div></div>
+    <nav id="paginazione" class="paginazione" aria-label="Pagine"></nav>`);
 
+  $('#paginazione').addEventListener('click', e => {
+    const b = e.target.closest('[data-pagina]');
+    if (!b || b.disabled) return;
+    state.pagina = Number(b.dataset.pagina);
+    mostraLista(filtro);
+    $('#griglia').scrollIntoView({ block: 'start' });
+  });
+  $('#paginazione').addEventListener('change', e => {
+    if (!e.target.matches('#per-pagina')) return;
+    perPagina = Number(e.target.value);
+    try { localStorage.setItem('perPagina', String(perPagina)); } catch { /* ignora */ }
+    state.pagina = 1;
+    mostraLista(filtro);
+  });
   $('#cerca').addEventListener('input', e => {
     state.q = e.target.value;
     salvaFiltri();
@@ -446,6 +473,12 @@ function mostraLista(filtro) {
 
   const items = ultimiPezzi.filter(it => passa(it));
   $('#conteggio').textContent = plur(items.length, 'pezzo', 'pezzi');
+  // Cambiati vista o filtri: si riparte dalla prima pagina (tornando da un pezzo invece la pagina resta).
+  const firma = JSON.stringify([filtro, state.q.trim(), ...CHIAVI_FILTRI.map(k => state[k])]);
+  if (firma !== state.firmaPagina) { state.firmaPagina = firma; state.pagina = 1; }
+  const pagine = perPagina ? Math.max(1, Math.ceil(items.length / perPagina)) : 1;
+  state.pagina = Math.min(Math.max(1, state.pagina), pagine);
+  renderPaginazione(items.length, pagine);
   if (!items.length) {
     const nessuno = state.q.trim() || attivi.length
       ? 'Nessun pezzo corrisponde ai filtri.'
@@ -453,12 +486,41 @@ function mostraLista(filtro) {
     griglia.innerHTML = `<div class="empty"><span class="big">🏺</span>${nessuno}</div>`;
     return;
   }
-  griglia.innerHTML = items.map(cardPezzo).join('');
+  const da = perPagina ? (state.pagina - 1) * perPagina : 0;
+  griglia.innerHTML = (perPagina ? items.slice(da, da + perPagina) : items).map(cardPezzo).join('');
+}
+
+// Barra sotto la griglia: pezzi per pagina, intervallo mostrato e numeri di pagina.
+function renderPaginazione(totale, pagine) {
+  const nav = $('#paginazione');
+  if (!nav) return;
+  if (!totale) { nav.innerHTML = ''; return; }
+  const p = state.pagina;
+  const da = perPagina ? (p - 1) * perPagina + 1 : 1;
+  const a = perPagina ? Math.min(totale, p * perPagina) : totale;
+  // Numeri visibili: prima, ultima e le vicine a quella attuale; i salti diventano «…».
+  const numeri = [...new Set([1, p - 1, p, p + 1, pagine])].filter(n => n >= 1 && n <= pagine).sort((x, y) => x - y);
+  const bottoni = [];
+  numeri.forEach((n, i) => {
+    if (i && n - numeri[i - 1] > 1) bottoni.push('<span class="pag-salto" aria-hidden="true">…</span>');
+    bottoni.push(`<button type="button" class="chip ${n === p ? 'on' : ''}" data-pagina="${n}"${n === p ? ' aria-current="page"' : ''} aria-label="Pagina ${n}">${n}</button>`);
+  });
+  nav.innerHTML = `
+    <label class="per-pagina muted small">Pezzi per pagina
+      <select id="per-pagina" class="select">${PER_PAGINA_SCELTE.map(n =>
+        `<option value="${n}"${n === perPagina ? ' selected' : ''}>${n || 'Tutti'}</option>`).join('')}</select>
+    </label>
+    <span class="muted small">${da}–${a} di ${totale}</span>
+    ${pagine > 1 ? `<span class="pag-numeri">
+      <button type="button" class="chip" data-pagina="${p - 1}"${p === 1 ? ' disabled' : ''} aria-label="Pagina precedente">‹</button>
+      ${bottoni.join('')}
+      <button type="button" class="chip" data-pagina="${p + 1}"${p === pagine ? ' disabled' : ''} aria-label="Pagina successiva">›</button>
+    </span>` : ''}`;
 }
 
 function cardPezzo(it) {
   const img = it.photos[0]
-    ? `<img src="${esc(it.photos[0].url)}" alt="${esc(it.name)}" loading="lazy">`
+    ? `<img src="${esc(mini(it.photos[0].url))}" alt="${esc(it.name)}" loading="lazy">`
     : '<div class="placeholder">🏺</div>';
   const est = it.latest_estimate;
   const sottotitolo = [it.collection, it.colour].filter(Boolean).join(' · ') || ' ';
@@ -507,7 +569,7 @@ async function dettaglio(id) {
       <p class="muted small">${plur(it.copies.length + 1, 'pezzo', 'pezzi')} in totale: ${sameN} dello stesso colore (incluso questo) e ${diffN} di colore diverso.</p>
       <ul class="copies-list">${it.copies.map(c => `
         <li><a href="#/pezzo/${c.id}">
-          <span class="thumb-sm">${c.photo ? `<img src="${esc(c.photo)}" alt="" loading="lazy">` : '🏺'}</span>
+          <span class="thumb-sm">${c.photo ? `<img src="${esc(mini(c.photo))}" alt="" loading="lazy">` : '🏺'}</span>
           <span class="cinfo">
             <strong>${esc(c.colour) || 'Colore non indicato'}</strong>
             <span class="muted small">${esc(c.collection) || 'Senza collezione'}${c.estimate != null ? ` · stima ${euro(c.estimate)}` : ''}</span>
@@ -1039,7 +1101,7 @@ function renderFoto() {
   revokePreviews();
   const vecchie = state.existingPhotos.map(p => `
     <div class="photo-tile">
-      <button type="button" class="tile-open" data-modifica-old="${p.id}" aria-label="Modifica foto"><img src="${esc(p.url)}" alt=""></button>
+      <button type="button" class="tile-open" data-modifica-old="${p.id}" aria-label="Modifica foto"><img src="${esc(mini(p.url))}" alt=""></button>
       <button type="button" class="x" data-rm-old="${p.id}" aria-label="Rimuovi foto">×</button>
     </div>`);
   const nuove = state.pendingPhotos.map((blob, i) => {
@@ -1388,7 +1450,7 @@ async function tabella(filtro) {
     const thumb = e.target.closest('.t-thumb');
     if (thumb) {
       const img = thumb.querySelector('img');
-      apriZoom(img.src, img.alt);
+      apriZoom(thumb.dataset.full || img.src, img.alt);
       return;
     }
     const salva = e.target.closest('.t-salva');
@@ -1424,7 +1486,7 @@ function rigaTabella(it, condizioni) {
   const data = (nome, valore) => `<td><input type="date" data-f="${nome}" value="${v(valore)}"></td>`;
   const spunta = (nome, on) => `<td class="t-check"><input type="checkbox" data-f="${nome}" ${on ? 'checked' : ''}></td>`;
   const foto = it.photos[0]
-    ? `<button type="button" class="t-thumb" title="Ingrandisci"><img src="${esc(it.photos[0].url)}" alt="${esc(it.name)}" loading="lazy"></button>`
+    ? `<button type="button" class="t-thumb" title="Ingrandisci" data-full="${esc(it.photos[0].url)}"><img src="${esc(mini(it.photos[0].url))}" alt="${esc(it.name)}" loading="lazy"></button>`
     : '<span class="t-vuoto">🏺</span>';
   const stato = `<td><select data-f="condition"><option value="">—</option>${condizioni.map(c =>
     `<option value="${esc(c)}" ${it.condition === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></td>`;
@@ -1508,9 +1570,42 @@ const titoloPacco = p => p.name ? esc(p.name) : `Pacco n. ${p.id}`;
 const residuoTesto = p => p.remaining > 0 ? `da pagare ${euro(p.remaining)}`
   : p.remaining < 0 ? `pagato in più ${euro(-p.remaining)}` : p.total > 0 ? 'saldato' : '';
 
+// Filtri della lista dei pacchi: restano impostati tornando alla lista.
+const filtriPacchi = { q: '', stati: [], carrier: '', destinatario: '', pagamento: '', min: '', max: '', ordine: 'recenti' };
+const FILTRI_PACCHI_VUOTI = { ...filtriPacchi };
+const normalizza = x => String(x ?? '').toLocaleLowerCase('it').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+function passaPacco(p, f = filtriPacchi) {
+  if (f.stati.length && !f.stati.includes(p.status)) return false;
+  if (f.carrier && normalizza(p.carrier).trim() !== f.carrier) return false;
+  if (f.destinatario && normalizza(p.recipient_name).trim() !== f.destinatario) return false;
+  if (f.pagamento === 'da-pagare' && !(p.remaining > 0)) return false;
+  if (f.pagamento === 'saldato' && !(p.remaining === 0 && p.total > 0)) return false;
+  if (f.pagamento === 'in-piu' && !(p.remaining < 0)) return false;
+  if (f.pagamento === 'nessuno' && p.paid > 0) return false;
+  const num = x => Number(String(x).replace(',', '.'));
+  if (f.min !== '' && !(p.total >= num(f.min))) return false;
+  if (f.max !== '' && !(p.total <= num(f.max))) return false;
+  const q = normalizza(f.q).trim();
+  if (q) {
+    const testo = normalizza([p.id, p.name, p.recipient_name, p.carrier, p.tracking, p.locker, p.address, p.phone,
+      p.email, p.notes, p.tracking_info?.label, ...p.items.map(i => i.name)].filter(x => x != null).join(' '));
+    if (!q.split(/\s+/).every(t => testo.includes(t))) return false;
+  }
+  return true;
+}
+
+const ORDINI_PACCHI = {
+  recenti: { label: 'Più recenti', fn: (a, b) => (b.created_on || '').localeCompare(a.created_on || '') || b.id - a.id },
+  vecchi: { label: 'Più vecchi', fn: (a, b) => (a.created_on || '').localeCompare(b.created_on || '') || a.id - b.id },
+  'valore-desc': { label: 'Valore più alto', fn: (a, b) => b.total - a.total },
+  'valore-asc': { label: 'Valore più basso', fn: (a, b) => a.total - b.total },
+  'da-pagare': { label: 'Più da pagare', fn: (a, b) => b.remaining - a.remaining },
+  nome: { label: 'Nome / destinatario', fn: (a, b) => (a.name || a.recipient_name || '').localeCompare(b.name || b.recipient_name || '', 'it') },
+};
+
 async function listaPacchi() {
   const pacchi = await api('/api/packages');
-  const aperti = pacchi.filter(p => !p.shipped), spediti = pacchi.filter(p => p.shipped);
   const card = p => `
     <a class="pacco-card ${p.shipped ? 'is-shipped' : ''}" href="#/pacco/${p.id}">
       <div class="pacco-top">
@@ -1519,13 +1614,34 @@ async function listaPacchi() {
       </div>
       <div class="pacco-dest">${esc(p.recipient_name) || '<span class="muted">Destinatario non indicato</span>'}${p.locker ? ` · <span class="muted">locker ${esc(p.locker)}</span>` : ''}</div>
       <div class="pacco-thumbs">${p.items.slice(0, 6).map(i =>
-        `<span class="thumb-sm" title="${esc(i.name)}">${i.photo ? `<img src="${esc(i.photo)}" alt="" loading="lazy">` : '🏺'}</span>`).join('')}
+        `<span class="thumb-sm" title="${esc(i.name)}">${i.photo ? `<img src="${esc(mini(i.photo))}" alt="" loading="lazy">` : '🏺'}</span>`).join('')}
         ${p.items.length > 6 ? `<span class="thumb-sm more">+${p.items.length - 6}</span>` : ''}</div>
       <div class="pacco-foot">
         <span>${plur(p.items.length, 'pezzo', 'pezzi')} · <span class="price">${euro(p.total)}</span>${residuoTesto(p) ? ` · <span class="${p.remaining > 0 ? 'da-pagare' : 'muted'}">${residuoTesto(p)}</span>` : ''}</span>
-        <span class="muted small">${[p.carrier, p.tracking].filter(Boolean).map(esc).join(' · ') || `creato il ${dataIt(p.created_on)}`}</span>
+        <span class="muted small">${[p.carrier, p.tracking].filter(Boolean).map(esc).join(' · ') || `creato il ${dataIt(p.created_on)}`}${p.tracking_info?.label ? ` · <strong title="Scaricato il ${esc(dataOra(p.tracking_info.fetched_at))}">${esc(p.tracking_info.label)}</strong>` : ''}</span>
       </div>
     </a>`;
+
+  // Vettori presenti, raggruppati senza badare a maiuscole e accenti.
+  const vettori = new Map();
+  for (const p of pacchi) {
+    const k = normalizza(p.carrier).trim();
+    if (k && !vettori.has(k)) vettori.set(k, p.carrier.trim());
+  }
+  // Destinatari presenti, con il numero di pacchi di ciascuno.
+  const destinatari = new Map();
+  for (const p of pacchi) {
+    const k = normalizza(p.recipient_name).trim();
+    if (!k) continue;
+    const d = destinatari.get(k) || { nome: p.recipient_name.trim(), n: 0 };
+    d.n += 1;
+    destinatari.set(k, d);
+  }
+  const f = filtriPacchi;
+  if (f.carrier && !vettori.has(f.carrier)) f.carrier = '';
+  if (f.destinatario && !destinatari.has(f.destinatario)) f.destinatario = '';
+  const opt = (val, label, sel) => `<option value="${esc(val)}"${sel ? ' selected' : ''}>${esc(label)}</option>`;
+
   render(`
     <header class="page-head">
       <div>
@@ -1534,12 +1650,74 @@ async function listaPacchi() {
       </div>
       <div class="head-side"><a class="btn primary small" href="#/pacco/nuovo">+ Nuovo pacco</a></div>
     </header>
-    <h2 class="sez-titolo">Da spedire <span class="muted small">${aperti.length}</span></h2>
-    ${aperti.length ? `<div class="pacchi-grid">${aperti.map(card).join('')}</div>`
-      : '<div class="empty small-empty">Nessun pacco in preparazione. Crea un pacco per prenotare uno o più pezzi.</div>'}
-    <h2 class="sez-titolo" style="margin-top:22px">Spediti <span class="muted small">${spediti.length}</span></h2>
-    ${spediti.length ? `<div class="pacchi-grid">${spediti.map(card).join('')}</div>`
-      : '<div class="empty small-empty">Nessun pacco spedito.</div>'}`);
+    <div class="search">${ICON.search}<input type="search" id="pacchi-cerca" placeholder="Cerca per nome, destinatario, tracking, locker, pezzo…" autocomplete="off" value="${esc(f.q)}"></div>
+    <div class="chips-wrap pacchi-stati" role="group" aria-label="Filtra per stato" id="pacchi-stati"></div>
+    <div class="pacchi-filtri">
+      <label class="field">Destinatario
+        <select class="select" id="pacchi-destinatario">${opt('', 'Tutti')}${[...destinatari].sort((a, b) => a[1].nome.localeCompare(b[1].nome, 'it'))
+          .map(([k, d]) => opt(k, `${d.nome} (${d.n})`, f.destinatario === k)).join('')}</select>
+      </label>
+      <label class="field">Vettore
+        <select class="select" id="pacchi-vettore">${opt('', 'Tutti')}${[...vettori].sort((a, b) => a[1].localeCompare(b[1], 'it'))
+          .map(([k, v]) => opt(k, v, f.carrier === k)).join('')}</select>
+      </label>
+      <label class="field">Pagamento
+        <select class="select" id="pacchi-pagamento">${[['', 'Tutti'], ['da-pagare', 'Da pagare'], ['saldato', 'Saldati'],
+          ['in-piu', 'Pagato in più'], ['nessuno', 'Nessun pagamento']].map(([k, v]) => opt(k, v, f.pagamento === k)).join('')}</select>
+      </label>
+      <label class="field">Valore da (€)<input id="pacchi-min" type="number" inputmode="decimal" step="any" min="0" value="${esc(f.min)}"></label>
+      <label class="field">a (€)<input id="pacchi-max" type="number" inputmode="decimal" step="any" min="0" value="${esc(f.max)}"></label>
+      <label class="field">Ordina
+        <select class="select" id="pacchi-ordine">${Object.entries(ORDINI_PACCHI).map(([k, v]) => opt(k, v.label, f.ordine === k)).join('')}</select>
+      </label>
+    </div>
+    <div id="pacchi-risultati"></div>`);
+
+  const aggiorna = () => {
+    // Conteggi per stato calcolati con tutti gli altri filtri attivi.
+    const senzaStato = pacchi.filter(p => passaPacco(p, { ...f, stati: [] }));
+    $('#pacchi-stati').innerHTML = `<button type="button" class="chip ${f.stati.length ? '' : 'on'}" data-stato-filtro="*" aria-pressed="${!f.stati.length}">Tutti <span class="n">${senzaStato.length}</span></button>`
+      + STATI_PACCO.map(s => {
+        const on = f.stati.includes(s.k);
+        return `<button type="button" class="chip ${on ? 'on' : ''}" data-stato-filtro="${s.k}" aria-pressed="${on}">${s.label} <span class="n">${senzaStato.filter(p => p.status === s.k).length}</span></button>`;
+      }).join('');
+    const visibili = pacchi.filter(p => passaPacco(p)).sort(ORDINI_PACCHI[f.ordine]?.fn ?? ORDINI_PACCHI.recenti.fn);
+    const aperti = visibili.filter(p => !p.shipped), spediti = visibili.filter(p => p.shipped);
+    const filtrato = JSON.stringify({ ...f, ordine: '' }) !== JSON.stringify({ ...FILTRI_PACCHI_VUOTI, ordine: '' });
+    const valore = arr => arr.reduce((t, p) => t + p.total, 0);
+    const daPagare = visibili.reduce((t, p) => t + Math.max(0, p.remaining), 0);
+    $('#pacchi-risultati').innerHTML = `
+      ${filtrato ? `<p class="pacchi-sommario muted small">${plur(visibili.length, 'pacco', 'pacchi')} su ${pacchi.length} · valore ${euro(valore(visibili))}${daPagare ? ` · da pagare ${euro(daPagare)}` : ''}
+        <button type="button" class="filtro-azzera" id="pacchi-azzera">Azzera filtri</button></p>` : ''}
+      <h2 class="sez-titolo">Da spedire <span class="muted small">${aperti.length}</span></h2>
+      ${aperti.length ? `<div class="pacchi-grid">${aperti.map(card).join('')}</div>`
+        : `<div class="empty small-empty">${filtrato ? 'Nessun pacco da spedire corrisponde ai filtri.' : 'Nessun pacco in preparazione. Crea un pacco per prenotare uno o più pezzi.'}</div>`}
+      <h2 class="sez-titolo" style="margin-top:22px">Spediti <span class="muted small">${spediti.length}</span></h2>
+      ${spediti.length ? `<div class="pacchi-grid">${spediti.map(card).join('')}</div>`
+        : `<div class="empty small-empty">${filtrato ? 'Nessun pacco spedito corrisponde ai filtri.' : 'Nessun pacco spedito.'}</div>`}`;
+  };
+  aggiorna();
+
+  $('#pacchi-cerca').addEventListener('input', e => { f.q = e.target.value; aggiorna(); });
+  $('#pacchi-vettore').addEventListener('change', e => { f.carrier = e.target.value; aggiorna(); });
+  $('#pacchi-destinatario').addEventListener('change', e => { f.destinatario = e.target.value; aggiorna(); });
+  $('#pacchi-pagamento').addEventListener('change', e => { f.pagamento = e.target.value; aggiorna(); });
+  $('#pacchi-ordine').addEventListener('change', e => { f.ordine = e.target.value; aggiorna(); });
+  $('#pacchi-min').addEventListener('input', e => { f.min = e.target.value; aggiorna(); });
+  $('#pacchi-max').addEventListener('input', e => { f.max = e.target.value; aggiorna(); });
+  $('#pacchi-stati').addEventListener('click', e => {
+    const b = e.target.closest('[data-stato-filtro]');
+    if (!b) return;
+    const k = b.dataset.statoFiltro;
+    if (k === '*') f.stati = [];
+    else f.stati = f.stati.includes(k) ? f.stati.filter(x => x !== k) : [...f.stati, k];
+    aggiorna();
+  });
+  $('#pacchi-risultati').addEventListener('click', e => {
+    if (!e.target.closest('#pacchi-azzera')) return;
+    Object.assign(f, { ...FILTRI_PACCHI_VUOTI, stati: [], ordine: f.ordine });
+    listaPacchi();
+  });
 }
 
 let paccoPezzi = [];      // pezzi nel pacco in modifica: {id, name, ..., price}
@@ -1606,6 +1784,15 @@ async function moduloPacco(id) {
           ${spedito ? '' : '<button type="button" class="btn soft small" id="aggiungi-pezzi">+ Aggiungi pezzi</button>'}
         </div>
         <div id="pacco-pezzi"></div>
+        <div class="grid-2 pacco-extra">
+          <label class="field">Sconto (€)
+            <input name="discount" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${v('discount')}">
+          </label>
+          <label class="field">Spese di spedizione (€)
+            <input name="shipping_cost" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${v('shipping_cost')}">
+          </label>
+        </div>
+        <div class="pacco-totale"><span>Totale pacco</span><strong id="pacco-totale-finale"></strong></div>
         ${spedito ? `
         <label class="field" style="margin-top:14px">Motivo della rettifica
           <input name="adjust_reason" type="text" autocomplete="off" maxlength="500" placeholder="es. arrivato danneggiato: vetrina scheggiata">
@@ -1673,6 +1860,7 @@ async function moduloPacco(id) {
           </label>` : ''}
         </div>
         ${spedito ? '' : '<p class="hint">La data di spedizione viene registrata quando confermi la spedizione.</p>'}
+        <div id="tracking-box"></div>
       </section>
 
       <section class="panel">
@@ -1690,7 +1878,8 @@ async function moduloPacco(id) {
 
       <div class="form-bar">
         ${p && !spedito ? '<button type="button" class="btn danger" id="elimina-pacco">Elimina</button>' : ''}
-        ${p ? `<a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica la nota del pacco in PDF: foto e prezzi dei pezzi, stato e pagamenti">Scarica nota (PDF)</a>` : ''}
+        ${p ? `<a class="btn soft scarica-nota" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica la nota del pacco in PDF: foto e prezzi dei pezzi, sconto, spedizione, stato e pagamenti">Scarica nota (PDF)</a>
+        <a class="btn soft scarica-nota" id="scarica-nota-blocco" href="/api/packages/${p.id}/nota?blocco=1" download title="Nota in PDF senza i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale a blocco">Nota a blocco (PDF)</a>` : ''}
         <span class="spacer"></span>
         <button class="btn ${spedito ? 'primary' : 'soft'}" type="submit" id="salva-pacco">Salva</button>
         ${spedito ? '' : '<button type="button" class="btn primary" id="spedisci">Conferma spedizione</button>'}
@@ -1700,6 +1889,10 @@ async function moduloPacco(id) {
   renderPezziPacco(spedito);
   if (p) { renderPagamenti(p); renderNotePacco(p); }
   const form = $('#modulo-pacco');
+  let ultimoPacco = p;
+  const mostraTracking = () => renderTracking(ultimoPacco, form);
+  mostraTracking();
+  for (const f of ['carrier', 'tracking']) form.elements[f].addEventListener('input', mostraTracking);
   for (const f of ['recipient_name', 'phone', 'email', 'address', 'locker', 'carrier']) attachCombo(form.elements[f], f);
   // Un destinatario già usato completa i recapiti vuoti con quelli del suo ultimo pacco.
   form.elements.recipient_name.addEventListener('change', () => {
@@ -1732,6 +1925,8 @@ async function moduloPacco(id) {
     renderPezziPacco(spedito);
   });
   $('#aggiungi-pezzi')?.addEventListener('click', () => sceltaPezzi(() => renderPezziPacco(spedito)));
+  for (const f of ['discount', 'shipping_cost']) form.elements[f].addEventListener('input', aggiornaTotalePacco);
+  aggiornaTotalePacco();
 
   const dati = () => {
     const d = Object.fromEntries([...form.elements].filter(el => el.name).map(el => [el.name, el.value]));
@@ -1758,6 +1953,24 @@ async function moduloPacco(id) {
     if (!cambiati.length) return true;
     return confirm(`Rettificare il prezzo di ${plur(cambiati.length, 'pezzo', 'pezzi')}? Anche il prezzo di vendita registrato cambierà.`);
   };
+
+  // Tracciamento InPost: salva il modulo (vettore e tracking possono essere appena cambiati), poi scarica lo stato.
+  $('#tracking-box').addEventListener('click', e => {
+    if (!e.target.closest('#traccia-inpost') || !id) return;
+    if (!confermaRettifica()) return;
+    const btn = e.target.closest('#traccia-inpost');
+    btn.textContent = 'Scarico…';
+    occupato(null, async () => {
+      try {
+        await salva();
+        const agg = await api(`/api/packages/${id}/tracking`, { method: 'POST' });
+        ultimoPacco = agg;
+        renderNotePacco(agg);
+        if (agg.tracking_error) toast(agg.tracking_error, 'errore');
+        else toast(`InPost: ${agg.tracking_info?.label ?? 'stato aggiornato'}`);
+      } finally { mostraTracking(); }
+    });
+  });
 
   form.addEventListener('submit', e => {
     e.preventDefault();
@@ -1863,6 +2076,35 @@ async function moduloPacco(id) {
   });
 }
 
+// Riquadro del tracciamento InPost nel modulo del pacco: bottone e ultimo stato scaricato.
+function renderTracking(p, form) {
+  const box = $('#tracking-box');
+  if (!box) return;
+  const carrier = form.elements.carrier.value, numero = form.elements.tracking.value.trim();
+  if (!/in\s*post/i.test(carrier)) { box.innerHTML = ''; return; }
+  const t = p && numero === (p.tracking || '').trim() ? p.tracking_info : null;
+  const bottone = !p
+    ? '<p class="hint">Salva il pacco per poter tracciare la spedizione InPost.</p>'
+    : !numero ? '<p class="hint">Inserisci il numero di tracking per tracciare la spedizione InPost.</p>'
+    : `<button type="button" class="btn soft small" id="traccia-inpost">${t?.fetched_at ? 'Aggiorna tracciamento' : 'Traccia con InPost'}</button>`;
+  const eventi = t?.events ?? [];
+  box.innerHTML = `
+    <div class="tracking">
+      <div class="tracking-head">
+        <div>
+          <strong>Tracciamento InPost</strong>
+          ${t?.label ? `<span class="badge tr-stato ${t.final ? 'finale' : ''}">${esc(t.label)}</span>` : ''}
+        </div>
+        ${bottone}
+      </div>
+      ${t?.fetched_at ? `<p class="muted small">Scaricato il ${dataOra(t.fetched_at)}${t.locker ? ` · locker ${esc(t.locker)}${t.locker_address ? ` (${esc(t.locker_address)})` : ''}` : ''}</p>` : ''}
+      ${t?.error ? `<p class="small da-pagare">Ultimo tentativo (${dataOra(t.attempted_at)}): ${esc(t.error)}</p>` : ''}
+      ${eventi.length ? `<ol class="tracking-eventi">${eventi.map(ev => `
+        <li><span class="muted small">${dataOra(ev.datetime)}</span> <span>${esc(ev.label)}</span>${ev.location ? ` <span class="muted small">· ${esc(ev.location)}</span>` : ''}</li>`).join('')}</ol>`
+        : t?.fetched_at ? '<p class="muted small">Nessun evento.</p>' : ''}
+    </div>`;
+}
+
 function renderPagamenti(p) {
   const box = $('#pagamenti');
   if (!box) return;
@@ -1917,9 +2159,13 @@ const voceDaPezzo = it => ({
 });
 
 function aggiornaTotalePacco() {
-  const tot = paccoPezzi.reduce((t, i) => t + (Number(String(i.price).replace(',', '.')) || 0), 0);
+  const num = x => Number(String(x ?? '').replace(',', '.')) || 0;
+  const tot = paccoPezzi.reduce((t, i) => t + num(i.price), 0);
   const el = $('#pacco-totale');
   if (el) el.textContent = euro(tot);
+  const form = $('#modulo-pacco');
+  const fin = $('#pacco-totale-finale');
+  if (fin && form) fin.textContent = euro(Math.round((tot - num(form.elements.discount?.value) + num(form.elements.shipping_cost?.value)) * 100) / 100);
 }
 
 function renderPezziPacco(spedito) {
@@ -1930,7 +2176,7 @@ function renderPezziPacco(spedito) {
   }
   box.innerHTML = `<ul class="pacco-lista">${paccoPezzi.map((i, n) => `
     <li${spedito ? ' class="spedito"' : ''}>
-      <a class="thumb-sm" href="#/pezzo/${i.id}">${i.photo ? `<img src="${esc(i.photo)}" alt="" loading="lazy">` : '🏺'}</a>
+      <a class="thumb-sm" href="#/pezzo/${i.id}">${i.photo ? `<img src="${esc(mini(i.photo))}" alt="" loading="lazy">` : '🏺'}</a>
       <span class="cinfo">
         <strong>${esc(i.name)}</strong>
         <span class="muted small">${[i.brand, i.collection, i.colour].filter(Boolean).map(esc).join(' · ')}${i.estimate != null ? ` · stima ${euro(i.estimate)}` : ''}</span>
@@ -1940,7 +2186,7 @@ function renderPezziPacco(spedito) {
         <input type="number" inputmode="decimal" step="any" min="0" placeholder="Prezzo" data-prezzo="${n}" value="${esc(i.price)}">€</label>
       ${spedito ? '' : `<button type="button" class="x-btn" data-togli-pezzo="${n}" aria-label="Togli ${esc(i.name)} dal pacco">×</button>`}
     </li>`).join('')}</ul>
-    <div class="pacco-totale"><span>Totale</span><strong id="pacco-totale"></strong></div>`;
+    <div class="pacco-totale"><span>Totale pezzi</span><strong id="pacco-totale"></strong></div>`;
   aggiornaTotalePacco();
 }
 
@@ -2015,7 +2261,7 @@ function sceltaPezzi(fatto) {
         <li data-testo="${esc([it.name, it.brand, it.collection, it.colour].filter(Boolean).join(' ').toLocaleLowerCase('it'))}">
           <label>
             <input type="checkbox" value="${it.id}">
-            <span class="thumb-sm">${it.photos[0] ? `<img src="${esc(it.photos[0].url)}" alt="" loading="lazy">` : '🏺'}</span>
+            <span class="thumb-sm">${it.photos[0] ? `<img src="${esc(mini(it.photos[0].url))}" alt="" loading="lazy">` : '🏺'}</span>
             <span class="cinfo"><strong>${esc(it.name)}</strong>
               <span class="muted small">${[it.brand, it.collection, it.colour].filter(Boolean).map(esc).join(' · ')}${stimaDi(it) != null ? ` · stima ${euro(stimaDi(it))}` : ''}</span></span>
           </label>
@@ -2801,6 +3047,11 @@ async function riepilogo() {
         </label>
       </div>
       <p class="hint">Il ripristino aggiunge i pezzi del backup a quelli già presenti: non cancella nulla.</p>
+      <div class="zona-pericolo">
+        <h3>Cancella tutti i dati</h3>
+        <p class="muted small">Elimina per sempre tutti i tuoi pezzi, foto, stime, note, etichette e pacchi con pagamenti e tracciamenti. Il profilo resta. Scarica prima un backup.</p>
+        <button type="button" class="btn danger" id="cancella-tutto">Cancella tutti i dati…</button>
+      </div>
     </section>`);
 
   // Grafici: cambio misura, tooltip al passaggio, ridisegno della linea al ridimensionamento.
@@ -2828,6 +3079,7 @@ async function riepilogo() {
     window.addEventListener('resize', () => { if (box.clientWidth !== w) { w = box.clientWidth; disegnaAndamento(box, serie); } }, { signal: fine.signal });
   }
 
+  $('#cancella-tutto').addEventListener('click', confermaCancellazioneTotale);
   $('#ripristino').addEventListener('change', async e => {
     const file = e.target.files[0];
     e.target.value = '';
@@ -2843,6 +3095,57 @@ async function riepilogo() {
       toast(err.message, 'errore');
     }
   });
+}
+
+// Cancellazione di tutti i dati: si conferma digitando la frase esatta (verificata anche dal server).
+const FRASE_CANCELLAZIONE = 'SONO SICURO DI QUELLO CHE FACCIO';
+function confermaCancellazioneTotale() {
+  const ov = document.createElement('div');
+  ov.className = 'sheet-overlay';
+  ov.innerHTML = `
+    <div class="sheet-panel" role="alertdialog" aria-modal="true" aria-labelledby="canc-titolo" aria-describedby="canc-testo">
+      <div class="sheet-head">
+        <h2 id="canc-titolo">Cancellare tutti i dati?</h2>
+        <button type="button" class="x-btn" data-chiudi aria-label="Chiudi">×</button>
+      </div>
+      <div id="canc-testo">
+        <p>Verranno eliminati <strong>per sempre</strong> tutti i pezzi, le foto, le stime, le note, le etichette e i pacchi (con pagamenti e tracciamenti). Non si può annullare: l'unico modo per recuperarli è un backup.</p>
+        <p>Per confermare digita <strong class="frase-conferma">${FRASE_CANCELLAZIONE}</strong></p>
+      </div>
+      <label class="field"><span class="sr-only">Frase di conferma</span>
+        <input id="canc-frase" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="${FRASE_CANCELLAZIONE}">
+      </label>
+      <div class="sheet-foot">
+        <button type="button" class="btn ghost" data-chiudi>Annulla</button>
+        <button type="button" class="btn danger" id="canc-conferma" disabled>Cancella tutto</button>
+      </div>
+    </div>`;
+  document.body.append(ov);
+  document.body.classList.add('no-scroll');
+  const chiudi = () => { ov.remove(); document.body.classList.remove('no-scroll'); window.removeEventListener('hashchange', chiudi); };
+  window.addEventListener('hashchange', chiudi);
+  const input = ov.querySelector('#canc-frase'), btn = ov.querySelector('#canc-conferma');
+  input.addEventListener('input', () => { btn.disabled = input.value.trim() !== FRASE_CANCELLAZIONE; });
+  input.addEventListener('paste', e => e.preventDefault());  // la frase va digitata, non incollata
+  ov.addEventListener('keydown', e => { if (e.key === 'Escape') chiudi(); });
+  ov.addEventListener('click', async e => {
+    if (e.target === ov || e.target.closest('[data-chiudi]')) { chiudi(); return; }
+    if (e.target !== btn || btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = 'Cancellazione…';
+    try {
+      const r = await api('/api/wipe', json('POST', { conferma: input.value.trim() }));
+      chiudi();
+      toast(`Cancellati ${plur(r.pezzi, 'pezzo', 'pezzi')} e ${plur(r.pacchi, 'pacco', 'pacchi')}`);
+      state.suggestions = null;
+      riepilogo();
+    } catch (err) {
+      toast(err.message, 'errore');
+      btn.textContent = 'Cancella tutto';
+      btn.disabled = input.value.trim() !== FRASE_CANCELLAZIONE;
+    }
+  });
+  input.focus();
 }
 
 /* ---------- accesso ---------- */
