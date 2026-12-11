@@ -58,9 +58,8 @@ const state = {
   ultimaLista: null,    // hash della vista elenco da cui si è aperto un pezzo
   scrollLista: null,    // { hash, y }: posizione di scorrimento da ripristinare al ritorno
   suggestions: null,
-  existingPhotos: [],   // foto già salvate del pezzo in modifica
+  photos: [],           // foto del pezzo in modifica, nell'ordine scelto: { id, url } se salvata, { blob } se nuova
   removedPhotoIds: [],  // id delle foto da eliminare al salvataggio
-  pendingPhotos: [],    // Blob delle foto nuove
   previewUrls: [],
   pagina: 1,            // pagina della collezione/archivio
   firmaPagina: '',      // vista e filtri a cui si riferisce `pagina`: se cambiano si torna alla prima
@@ -722,10 +721,9 @@ async function moduloPezzo(id) {
   ]);
   state.suggestions = sugg;
   state.conditions = sugg.conditions;
-  state.existingPhotos = it ? [...it.photos] : [];
+  state.photos = it ? it.photos.map(p => ({ id: p.id, url: p.url })) : [];
   state.tagsModulo = it ? it.tags.map(t => t.name) : [];
   state.removedPhotoIds = [];
-  state.pendingPhotos = [];
 
   const est = it?.latest_estimate;
   const s = it?.sale;
@@ -752,7 +750,7 @@ async function moduloPezzo(id) {
             <input type="file" id="fotoGalleria" accept="image/*" multiple hidden>
           </label>
         </div>
-        <p class="hint">Tocca una foto per ritagliarla, regolarne luce e colore, o scriverci sopra. La × la rimuove.</p>
+        <p class="hint">Tocca una foto per ritagliarla, regolarne luce e colore, o scriverci sopra. La × la rimuove. Le frecce (o il trascinamento) cambiano l'ordine: la prima foto è la copertina.</p>
       </section>
 
       <section class="panel">
@@ -1099,20 +1097,27 @@ function comboTabella(corpo) {
 
 function renderFoto() {
   revokePreviews();
-  const vecchie = state.existingPhotos.map(p => `
-    <div class="photo-tile">
-      <button type="button" class="tile-open" data-modifica-old="${p.id}" aria-label="Modifica foto"><img src="${esc(mini(p.url))}" alt=""></button>
-      <button type="button" class="x" data-rm-old="${p.id}" aria-label="Rimuovi foto">×</button>
-    </div>`);
-  const nuove = state.pendingPhotos.map((blob, i) => {
-    const url = URL.createObjectURL(blob);
-    state.previewUrls.push(url);
-    return `<div class="photo-tile">
-      <button type="button" class="tile-open" data-modifica-new="${i}" aria-label="Modifica foto"><img src="${url}" alt=""></button>
-      <button type="button" class="x" data-rm-new="${i}" aria-label="Rimuovi foto">×</button>
+  const n = state.photos.length;
+  $('#foto').innerHTML = state.photos.map((p, i) => {
+    let url = p.url ? mini(p.url) : null;
+    if (!url) { url = URL.createObjectURL(p.blob); state.previewUrls.push(url); }
+    return `<div class="photo-tile" draggable="true" data-pos="${i}">
+      <button type="button" class="tile-open" data-modifica="${i}" aria-label="Modifica foto ${i + 1}"><img src="${esc(url)}" alt="" draggable="false"></button>
+      <button type="button" class="x" data-rimuovi="${i}" aria-label="Rimuovi foto ${i + 1}">×</button>
+      ${i === 0 && n > 1 ? '<span class="cover-badge">Copertina</span>' : ''}
+      ${n > 1 ? `<div class="tile-move">
+        <button type="button" data-sposta="${i}" data-verso="-1" aria-label="Sposta la foto ${i + 1} prima" ${i === 0 ? 'disabled' : ''}>‹</button>
+        <button type="button" data-sposta="${i}" data-verso="1" aria-label="Sposta la foto ${i + 1} dopo" ${i === n - 1 ? 'disabled' : ''}>›</button>
+      </div>` : ''}
     </div>`;
-  });
-  $('#foto').innerHTML = [...vecchie, ...nuove].join('');
+  }).join('');
+}
+
+function spostaFoto(da, a) {
+  if (da === a || a < 0 || a >= state.photos.length) return;
+  const [foto] = state.photos.splice(da, 1);
+  state.photos.splice(a, 0, foto);
+  renderFoto();
 }
 
 function bindModulo(id) {
@@ -1122,35 +1127,60 @@ function bindModulo(id) {
   }
 
   const aggiungi = async e => {
-    for (const file of [...e.target.files]) state.pendingPhotos.push(await ridimensiona(file));
+    for (const file of [...e.target.files]) state.photos.push({ blob: await ridimensiona(file) });
     e.target.value = '';
     renderFoto();
   };
   $('#fotoCamera').addEventListener('change', aggiungi);
   $('#fotoGalleria').addEventListener('change', aggiungi);
 
-  $('#foto').addEventListener('click', e => {
-    const apri = e.target.closest('[data-modifica-old],[data-modifica-new]');
-    if (apri) {
-      if (apri.dataset.modificaOld) {
-        const foto = state.existingPhotos.find(p => p.id === Number(apri.dataset.modificaOld));
-        if (foto) modificaFotoEsistente(foto);
-      } else {
-        modificaFotoNuova(Number(apri.dataset.modificaNew));
-      }
+  const griglia = $('#foto');
+  griglia.addEventListener('click', e => {
+    const sposta = e.target.closest('[data-sposta]');
+    if (sposta) {
+      const i = Number(sposta.dataset.sposta);
+      spostaFoto(i, i + Number(sposta.dataset.verso));
       return;
     }
-    const oldBtn = e.target.closest('[data-rm-old]');
-    const newBtn = e.target.closest('[data-rm-new]');
-    if (oldBtn) {
-      const pid = Number(oldBtn.dataset.rmOld);
-      state.removedPhotoIds.push(pid);
-      state.existingPhotos = state.existingPhotos.filter(p => p.id !== pid);
-      renderFoto();
-    } else if (newBtn) {
-      state.pendingPhotos.splice(Number(newBtn.dataset.rmNew), 1);
+    const apri = e.target.closest('[data-modifica]');
+    if (apri) { modificaFoto(Number(apri.dataset.modifica)); return; }
+    const rimuovi = e.target.closest('[data-rimuovi]');
+    if (rimuovi) {
+      const [foto] = state.photos.splice(Number(rimuovi.dataset.rimuovi), 1);
+      if (foto?.id) state.removedPhotoIds.push(foto.id);
       renderFoto();
     }
+  });
+
+  // Trascinamento delle foto per riordinarle (mouse; sul telefono ci sono le frecce).
+  let trascinata = null;
+  griglia.addEventListener('dragstart', e => {
+    const tile = e.target.closest('.photo-tile');
+    if (!tile) return;
+    trascinata = Number(tile.dataset.pos);
+    tile.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(trascinata));
+  });
+  griglia.addEventListener('dragover', e => {
+    if (trascinata === null) return;
+    const tile = e.target.closest('.photo-tile');
+    if (!tile) return;
+    e.preventDefault();
+    griglia.querySelectorAll('.drop-target').forEach(t => t !== tile && t.classList.remove('drop-target'));
+    tile.classList.add('drop-target');
+  });
+  griglia.addEventListener('drop', e => {
+    const tile = e.target.closest('.photo-tile');
+    if (trascinata === null || !tile) return;
+    e.preventDefault();
+    const da = trascinata;
+    trascinata = null;
+    spostaFoto(da, Number(tile.dataset.pos));
+  });
+  griglia.addEventListener('dragend', () => {
+    trascinata = null;
+    griglia.querySelectorAll('.dragging, .drop-target').forEach(t => t.classList.remove('dragging', 'drop-target'));
   });
 
   // Avviso se l'articolo esiste già: indica se il colore inserito coincide con quelli presenti.
@@ -1205,7 +1235,11 @@ function bindModulo(id) {
     const daAggiungere = $('#tag-input')?.value.trim();
     if (daAggiungere) { aggiungiEtichetta(daAggiungere); $('#tag-input').value = ''; }
     state.tagsModulo.forEach(t => fd.append('tags', t));
-    state.pendingPhotos.forEach(blob => fd.append('photos', blob, 'foto.jpg'));
+    // Ordine delle foto: «id» per quelle salvate, «nuova» per i file nuovi, nello stesso ordine.
+    for (const p of state.photos) {
+      if (p.blob) { fd.append('photos', p.blob, 'foto.jpg'); fd.append('ordine_foto', 'nuova'); }
+      else fd.append('ordine_foto', String(p.id));
+    }
     state.removedPhotoIds.forEach(pid => fd.append('rimuovi_foto', pid));
 
     const btn = $('#salva');
@@ -2319,21 +2353,20 @@ let editor = null;
 let trascinamento = null;
 let frameRegolazioni = 0;
 
-async function modificaFotoEsistente(foto) {
-  let blob;
-  try { blob = await (await fetch(foto.url)).blob(); }
-  catch { toast('Impossibile caricare la foto.', 'errore'); return; }
+// La foto modificata resta al suo posto; se era già salvata, l'originale viene eliminato al salvataggio.
+async function modificaFoto(i) {
+  const foto = state.photos[i];
+  if (!foto) return;
+  let blob = foto.blob;
+  if (!blob) {
+    try { blob = await (await fetch(foto.url)).blob(); }
+    catch { toast('Impossibile caricare la foto.', 'errore'); return; }
+  }
   apriEditor(blob, nuova => {
-    state.removedPhotoIds.push(foto.id);
-    state.existingPhotos = state.existingPhotos.filter(p => p.id !== foto.id);
-    state.pendingPhotos.push(nuova);
-    renderFoto();
-  });
-}
-
-function modificaFotoNuova(i) {
-  apriEditor(state.pendingPhotos[i], nuova => {
-    state.pendingPhotos[i] = nuova;
+    const pos = state.photos.indexOf(foto);
+    if (pos < 0) return;
+    if (foto.id) state.removedPhotoIds.push(foto.id);
+    state.photos[pos] = { blob: nuova };
     renderFoto();
   });
 }

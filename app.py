@@ -810,16 +810,39 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
     # Nuove foto.
     position = db.execute("SELECT COALESCE(MAX(position), -1) FROM photos WHERE item_id = ?",
                           (item_id,)).fetchone()[0] + 1
+    nuove = []
     for upload in request.files.getlist("photos"):
         if upload.filename:
-            db.execute("INSERT INTO photos (item_id, filename, position) VALUES (?, ?, ?)",
-                       (item_id, _save_photo(upload), position))
+            cur = db.execute("INSERT INTO photos (item_id, filename, position) VALUES (?, ?, ?)",
+                             (item_id, _save_photo(upload), position))
+            nuove.append(cur.lastrowid)
             position += 1
+
+    # Ordine delle foto: «id» per una foto già salvata, «nuova» per la prossima delle foto caricate.
+    if "ordine_foto" in form:
+        _riordina_foto(db, item_id, form.getlist("ordine_foto"), nuove)
 
     db.commit()
     for filename in to_delete:
         _delete_file(filename)
     return _item_out(db, _fetch_row(db, item_id))
+
+
+def _riordina_foto(db: sqlite3.Connection, item_id: int, ordine: list, nuove: list[int]) -> None:
+    """Rinumera le foto del pezzo nell'ordine dato; quelle non citate restano in fondo, nel loro ordine."""
+    proprie = [r["id"] for r in db.execute(
+        "SELECT id FROM photos WHERE item_id = ? ORDER BY position, id", (item_id,))]
+    valide = set(proprie)
+    coda = iter(nuove)
+    scelte: list[int] = []
+    for voce in ordine:
+        voce = str(voce).strip()
+        pid = next(coda, None) if voce == "nuova" else (int(voce) if voce.isdigit() else None)
+        if pid in valide and pid not in scelte:
+            scelte.append(pid)
+    scelte += [pid for pid in proprie if pid not in scelte]
+    for pos, pid in enumerate(scelte):
+        db.execute("UPDATE photos SET position = ? WHERE id = ?", (pos, pid))
 
 
 # ---------- pagine e file ----------
@@ -1468,26 +1491,24 @@ def _data_txt(s: str | None) -> str:
 TRACKING_MIN_SECONDI = 30  # tra due scaricamenti dello stesso pacco
 
 
-@app.post("/api/packages/<int:pid>/tracking")
-@login_required
-def package_tracking(pid: int):
-    """Scarica da InPost lo stato della spedizione e lo conserva con la data dello scaricamento."""
-    db = get_db()
-    row = _fetch_package(db, pid)
-    if not _is_inpost(row):
-        abort(400, description="Il tracciamento automatico è disponibile solo per le spedizioni InPost.")
+def aggiorna_tracking(db: sqlite3.Connection, row, min_secondi: int = TRACKING_MIN_SECONDI) -> str | None:
+    """Scarica da InPost lo stato della spedizione `row` e lo conserva con la data dello scaricamento.
+
+    Se lo stato cambia aggiunge una nota al pacco. Non scarica di nuovo se l'ultimo tentativo è di meno
+    di `min_secondi` fa. Fa il commit e restituisce il messaggio d'errore, o None se è andato bene.
+    Il chiamante deve aver già controllato che il pacco sia InPost con un tracking valido.
+    """
+    pid = row["id"]
     numero = inpost.numero_valido(row["tracking"])
-    if not numero:
-        abort(400, description="Numero di tracking mancante o non valido: salva prima il pacco con il tracking.")
     prec = db.execute("SELECT * FROM package_tracking WHERE package_id = ?", (pid,)).fetchone()
     adesso = datetime.now()
     if prec and prec["tracking"] == numero and prec["attempted_at"]:
         try:
             trascorsi = (adesso - datetime.fromisoformat(prec["attempted_at"])).total_seconds()
         except ValueError:
-            trascorsi = TRACKING_MIN_SECONDI
-        if 0 <= trascorsi < TRACKING_MIN_SECONDI:
-            return jsonify(_package_out(db, row))  # appena scaricato: si restituisce quello salvato
+            trascorsi = min_secondi
+        if 0 <= trascorsi < min_secondi:
+            return None  # appena scaricato: resta quello salvato
     quando = adesso.isoformat(timespec="seconds")
     # I dati di un numero diverso non valgono più; quelli dello stesso numero restano se il tentativo fallisce.
     stessi = prec is not None and prec["tracking"] == numero
@@ -1500,9 +1521,7 @@ def package_tracking(pid: int):
                         fetched_at = excluded.fetched_at, attempted_at = excluded.attempted_at, error = excluded.error""",
                    (pid, numero, prec["data"] if stessi else None, prec["fetched_at"] if stessi else None, quando, str(e)))
         db.commit()
-        out = _package_out(db, row)
-        out["tracking_error"] = str(e)
-        return jsonify(out)
+        return str(e)
     try:
         vecchio = inpost.riassunto(json.loads(prec["data"])) if stessi and prec["data"] else None
     except ValueError:
@@ -1516,7 +1535,24 @@ def package_tracking(pid: int):
     if nuovo and nuovo["status"] and (vecchio is None or vecchio["status"] != nuovo["status"]):
         _add_package_note(db, pid, f"InPost: {nuovo['label']}")
     db.commit()
-    return jsonify(_package_out(db, row))
+    return None
+
+
+@app.post("/api/packages/<int:pid>/tracking")
+@login_required
+def package_tracking(pid: int):
+    """Scarica da InPost lo stato della spedizione e lo conserva con la data dello scaricamento."""
+    db = get_db()
+    row = _fetch_package(db, pid)
+    if not _is_inpost(row):
+        abort(400, description="Il tracciamento automatico è disponibile solo per le spedizioni InPost.")
+    if not inpost.numero_valido(row["tracking"]):
+        abort(400, description="Numero di tracking mancante o non valido: salva prima il pacco con il tracking.")
+    errore = aggiorna_tracking(db, row)
+    out = _package_out(db, row)
+    if errore:
+        out["tracking_error"] = errore
+    return jsonify(out)
 
 
 @app.get("/api/packages/<int:pid>/nota")

@@ -28,6 +28,8 @@ nota_pdf.py         nota del pacco in PDF (reportlab)
 run.sh            script di avvio (permessi, venv, server waitress)
 serve.py            server di produzione waitress (usato da run.sh)
 manage.py           gestione profili da riga di comando
+aggiorna_tracking.py aggiornamento InPost dei pacchi spediti
+aggiorna.sh         lancia aggiorna_tracking.py con il venv locale (per cron)
 requirements.txt    dipendenze Python
 static/
   index.html        shell dell'app
@@ -106,6 +108,18 @@ python manage.py password mario      # imposta una nuova password (chiude le ses
 python manage.py disconnetti mario   # chiude le sessioni su tutti i dispositivi
 python manage.py elimina mario       # elimina il profilo e i suoi pezzi (chiede conferma)
 python manage.py adotta mario        # assegna a un profilo i pezzi creati prima dei login
+```
+
+### Tracciamento automatico (cron)
+
+`aggiorna_tracking.py` scarica da InPost lo stato di tutti i pacchi in stato «Spedito» (non ancora
+ricevuti) con un numero di tracking valido, per tutti i profili. Se lo stato cambia aggiunge una nota
+al pacco, come l'aggiornamento manuale. Stampa solo gli errori (con `-v` anche ogni pacco) ed esce con
+codice 1 se qualcosa è fallito. `aggiorna.sh` lo lancia con il venv locale, da qualunque cartella, e salta
+l'esecuzione se la precedente è ancora in corso. Esempio di crontab, ogni 2 ore:
+
+```
+0 */2 * * *  /percorso/catalogo/aggiorna.sh
 ```
 
 ## Stato, scatola, posizione e note

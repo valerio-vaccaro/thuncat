@@ -284,6 +284,21 @@ input:focus { border-color: var(--brand-2); box-shadow: 0 0 0 4px rgba(184, 100,
   border: 0; background: rgba(20, 12, 8, .7); color: #fff; font-size: 17px; line-height: 1; cursor: pointer;
 }
 .photo-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.photo-tile[draggable="true"] { cursor: grab; }
+.photo-tile.dragging { opacity: .4; }
+.photo-tile.drop-target { outline: 3px solid var(--brand); outline-offset: -3px; }
+.photo-tile .cover-badge {
+  position: absolute; top: 6px; left: 6px; z-index: 1; pointer-events: none; padding: 3px 8px; border-radius: 999px;
+  background: rgba(20, 12, 8, .7); color: #fff; font-size: .7rem; font-weight: 700;
+}
+.photo-tile .tile-move {
+  position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 1; display: flex; justify-content: space-between; pointer-events: none;
+}
+.photo-tile .tile-move button {
+  pointer-events: auto; width: 30px; height: 30px; border-radius: 50%; border: 0; cursor: pointer;
+  background: rgba(20, 12, 8, .7); color: #fff; font-size: 20px; line-height: 1;
+}
+.photo-tile .tile-move button:disabled { visibility: hidden; }
 
 /* pulsanti */
 .btn {
