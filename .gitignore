@@ -225,3 +225,4 @@ __marimo__/
 uploads
 *.db
 *.bak
+.aggiorna.lock

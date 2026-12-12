@@ -284,6 +284,7 @@ input:focus { border-color: var(--brand-2); box-shadow: 0 0 0 4px rgba(184, 100,
   border: 0; background: rgba(20, 12, 8, .7); color: #fff; font-size: 17px; line-height: 1; cursor: pointer;
 }
 .photo-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+#fotoIncolla { grid-column: 1 / -1; }
 .photo-tile[draggable="true"] { cursor: grab; }
 .photo-tile.dragging { opacity: .4; }
 .photo-tile.drop-target { outline: 3px solid var(--brand); outline-offset: -3px; }
@@ -457,6 +458,29 @@ input:focus { border-color: var(--brand-2); box-shadow: 0 0 0 4px rgba(184, 100,
 .viz-key i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 .viz-key i.pos { background: var(--viz-pos); }
 .viz-key i.neg { background: var(--viz-neg); }
+
+/* spesa e incassi: due barre per anno */
+.abars { display: grid; gap: 4px; margin-top: 12px; }
+.abar { display: grid; grid-template-columns: 44px 1fr; align-items: center; gap: 10px; padding: 6px 4px; border-radius: 8px; outline: none; }
+.abar:hover, .abar:focus-visible { background: var(--surface-2); }
+.abar-coppia { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 10px; }
+.hbar-fill.pos { background: var(--viz-pos); }
+.hbar-fill.neg { background: var(--viz-neg); }
+.pallino-viz { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; }
+
+.classifiche { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.ranking.con-foto li { grid-template-columns: 30px 44px 1fr auto; }
+.ranking.con-foto img, .ranking .senza-foto { width: 44px; height: 44px; border-radius: 10px; object-fit: cover; display: block; background: var(--bg-2); }
+.ranking.con-foto a { min-width: 0; overflow-wrap: anywhere; }
+.ranking.con-foto small { display: block; color: var(--muted); font-size: .8rem; }
+
+.viz-tabella { overflow-x: auto; }
+.viz-tabella table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+.viz-tabella th, .viz-tabella td { padding: 7px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.viz-tabella th { color: var(--muted); font-size: .78rem; }
+.viz-tabella th:first-child, .viz-tabella td:first-child { text-align: left; }
+.viz-sotto { margin: 18px 0 10px; font-size: .95rem; }
+.coppie { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 10px 22px; font-size: .85rem; }
 
 .viz-box { margin-top: 10px; touch-action: pan-y; }
 .viz-svg { display: block; overflow: visible; }

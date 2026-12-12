@@ -197,6 +197,36 @@ class _Stati(Flowable):
                 c.drawCentredString(x, y - r - 7.6 * mm, quando)
 
 
+class _Firma(Flowable):
+    """Riga fissa in fondo all'ultima pagina: data e ora, portale con versione e link al repository.
+
+    Va messa per ultima nel documento: non occupa spazio e si disegna sopra il piè di pagina,
+    nel margine inferiore della pagina in cui finisce il contenuto.
+    """
+
+    def __init__(self, testo: str, url: str):
+        super().__init__()
+        self.testo, self.url = testo, url
+
+    def wrap(self, *_):
+        return 0, 0
+
+    def draw(self):
+        c = self.canv
+        x0, y0 = c.absolutePosition(0, 0)
+        c.translate(-x0, -y0)  # coordinate della pagina
+        y, font, corpo = 14 * mm, "Helvetica", 7.5
+        link = self.url.removeprefix("https://")
+        c.setFont(font, corpo)
+        c.setFillColor(MUTED)
+        c.drawString(MARGIN, y, self.testo)
+        w = c.stringWidth(link, font, corpo)
+        x = PAGE_W - MARGIN - w
+        c.setFillColor(BRAND)
+        c.drawString(x, y, link)
+        c.linkURL(self.url, (x, y - 2, x + w, y + corpo), relative=1)
+
+
 def _box(contenuto: list, larghezza: float, sfondo=SURFACE) -> Table:
     t = Table([[contenuto]], colWidths=[larghezza])
     t.setStyle(TableStyle([
@@ -225,10 +255,12 @@ def _campi(coppie: list[tuple[str, object]], st: dict, vuoto: str) -> list:
     return [t]
 
 
-def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: dict, a_blocco: bool = False) -> bytes:
+def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: dict, repo_url: str,
+                versione: str | None = None, a_blocco: bool = False) -> bytes:
     """PDF del pacco `p` (come lo restituisce _package_out).
 
     Con `a_blocco` la nota non mostra i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale.
+    In fondo all'ultima pagina compaiono data e ora, nome del repository `repo_url` e `versione` del portale.
     """
     st = _stili()
     titolo = f"Pacco n. {p['id']}"
@@ -403,6 +435,9 @@ def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: d
         ("TOPPADDING", (1, 0), (1, 0), 8 * mm),
     ]))
     s.append(KeepTogether([blocco]))
+
+    portale = repo_url.rstrip("/").rsplit("/", 1)[-1] + (f" versione {versione}" if versione else "")
+    s.append(_Firma(_pulisci(f"Generato il {generato} con {portale}"), repo_url))
 
     doc.build(s, onFirstPage=pagina, onLaterPages=pagina)
     return buf.getvalue()

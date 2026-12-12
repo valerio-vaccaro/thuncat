@@ -116,7 +116,10 @@ async function ridimensiona(file, max = 1600) {
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * scala);
   c.height = Math.round(bmp.height * scala);
-  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';  // il JPEG non ha trasparenza: senza sfondo diventerebbe nera
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(bmp, 0, 0, c.width, c.height);
   bmp.close?.();
   return new Promise(res => c.toBlob(b => res(b || file), 'image/jpeg', 0.85));
 }
@@ -749,8 +752,9 @@ async function moduloPezzo(id) {
           <label class="btn soft">🖼️ Dalla galleria
             <input type="file" id="fotoGalleria" accept="image/*" multiple hidden>
           </label>
+          ${puoLeggereAppunti() ? '<button type="button" class="btn soft" id="fotoIncolla">📋 Incolla</button>' : ''}
         </div>
-        <p class="hint">Tocca una foto per ritagliarla, regolarne luce e colore, o scriverci sopra. La × la rimuove. Le frecce (o il trascinamento) cambiano l'ordine: la prima foto è la copertina.</p>
+        <p class="hint">Puoi anche incollare un'immagine copiata con Ctrl+V (Cmd+V su Mac). Tocca una foto per ritagliarla, regolarne luce e colore, o scriverci sopra. La × la rimuove. Le frecce (o il trascinamento) cambiano l'ordine: la prima foto è la copertina.</p>
       </section>
 
       <section class="panel">
@@ -1120,17 +1124,60 @@ function spostaFoto(da, a) {
   renderFoto();
 }
 
+// La lettura diretta degli appunti (pulsante «Incolla») è permessa solo in HTTPS o su localhost; Ctrl+V funziona sempre.
+const puoLeggereAppunti = () => window.isSecureContext && !!navigator.clipboard?.read;
+
+let chiudiIncolla = null;
 function bindModulo(id) {
   const form = $('#modulo');
   for (const field of ['name', 'brand', 'colour', 'collection', 'seller', 'buyer', 'location']) {
     attachCombo(form.elements[field], field);
   }
 
-  const aggiungi = async e => {
-    for (const file of [...e.target.files]) state.photos.push({ blob: await ridimensiona(file) });
-    e.target.value = '';
+  const aggiungiFile = async files => {
+    for (const file of files) {
+      const blob = await ridimensiona(file);
+      if (!form.isConnected) return;  // nel frattempo si è cambiata pagina
+      state.photos.push({ blob });
+    }
     renderFoto();
   };
+  const aggiungi = async e => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    await aggiungiFile(files);
+  };
+  const incolla = async files => {
+    await aggiungiFile(files);
+    if (form.isConnected) toast(files.length === 1 ? 'Foto incollata' : `${files.length} foto incollate`);
+  };
+
+  chiudiIncolla?.();
+  const fineIncolla = new AbortController();
+  chiudiIncolla = () => { fineIncolla.abort(); chiudiIncolla = null; };
+  window.addEventListener('hashchange', () => chiudiIncolla?.(), { signal: fineIncolla.signal });
+  document.addEventListener('paste', e => {
+    if (!form.isConnected || $('.editor')) return;
+    const immagini = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith('image/'));
+    if (!immagini.length) return;
+    // Da fogli di calcolo e simili arrivano insieme testo e immagine: in un campo vince il testo.
+    if (e.target.closest?.('input, textarea') && e.clipboardData.getData('text/plain')) return;
+    e.preventDefault();
+    incolla(immagini);
+  }, { signal: fineIncolla.signal });
+  $('#fotoIncolla')?.addEventListener('click', async () => {
+    try {
+      const immagini = [];
+      for (const voce of await navigator.clipboard.read()) {
+        const tipo = voce.types.find(t => t.startsWith('image/'));
+        if (tipo) immagini.push(await voce.getType(tipo));
+      }
+      if (!immagini.length) { toast('Negli appunti non c\'è un\'immagine.', 'errore'); return; }
+      await incolla(immagini);
+    } catch {
+      toast('Il browser non ha permesso di leggere gli appunti.', 'errore');
+    }
+  });
   $('#fotoCamera').addEventListener('change', aggiungi);
   $('#fotoGalleria').addEventListener('change', aggiungi);
 
@@ -2854,20 +2901,174 @@ function piegaAltri(gruppi, max) {
   }), { n: 0, venduti: 0, valore: 0, costo: 0 })];
 }
 
-// Barre orizzontali, una sola serie: etichetta e valore sempre visibili, dettagli al passaggio.
-function barreHtml(gruppi, metrica) {
+// Come `raggruppa`, per etichetta: un pezzo con più etichette conta in ognuna. Comprende i venduti.
+function raggruppaTag(tutti) {
+  const gruppi = new Map();
+  for (const it of tutti) {
+    for (const t of it.tags.length ? it.tags : [null]) {
+      const k = t ? chiaveTag(t.name) : '';
+      if (!gruppi.has(k)) gruppi.set(k, { label: t?.name ?? 'Senza etichette', colour: t?.colour, vuoto: !t, pezzi: [] });
+      gruppi.get(k).pezzi.push(it);
+    }
+  }
+  return [...gruppi.values()].map(g => {
+    const attivi = g.pezzi.filter(it => !it.sold), venduti = g.pezzi.filter(it => it.sold);
+    const stimati = attivi.filter(it => stimaDi(it) != null);
+    const valore = somma(stimati, stimaDi);
+    return { ...g, n: attivi.length, valore, costo: somma(attivi, costoDi), media: stimati.length ? valore / stimati.length : null,
+      rival: rivalutazione(attivi), venduti: venduti.length, incassi: somma(venduti, incassoDi) };
+  });
+}
+
+const costoDi = it => it.acquisition_price ?? null;
+const incassoDi = it => it.sale?.price ?? null;
+const somma = (pezzi, f) => pezzi.reduce((t, it) => t + (f(it) ?? 0), 0);
+const media = valori => (valori.length ? valori.reduce((a, b) => a + b, 0) / valori.length : null);
+function mediana(valori) {
+  if (!valori.length) return null;
+  const v = [...valori].sort((a, b) => a - b), m = v.length >> 1;
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+const giorniTra = (da, a) => Math.round((new Date(a) - new Date(da)) / 86400000);
+const durata = g => (g < 60 ? plur(g, 'giorno', 'giorni') : g < 730 ? `${Math.round(g / 30.44)} mesi`
+  : `${(g / 365.25).toLocaleString('it-IT', { maximumFractionDigits: 1 })} anni`);
+const segnoPct = x => (x == null ? '—' : `${Math.round(x * 100) > 0 ? '+' : Math.round(x * 100) < 0 ? '−' : ''}${Math.abs(Math.round(x * 100))}%`);
+const classeSegno = n => (n > 0 ? 'positive' : n < 0 ? 'negative' : '');
+// Stima rispetto al costo, sui soli pezzi che hanno entrambi (null se non ce ne sono).
+function rivalutazione(pezzi) {
+  const p = pezzi.filter(it => stimaDi(it) != null && costoDi(it));
+  const costo = somma(p, costoDi);
+  return costo ? (somma(p, stimaDi) - costo) / costo : null;
+}
+
+// Righe di barre orizzontali: { label, v, testo, tip, colour? }. Etichetta e valore sempre visibili, dettagli al passaggio.
+function righeHtml(righe, max = Math.max(...righe.map(r => r.v), 0) || 1) {
+  return `<div class="hbars">${righe.map(r => `<div class="hbar" tabindex="0" data-tip="${esc(r.tip)}">
+      <span class="hbar-label">${r.colour ? `<i class="pallino-viz" style="background:${esc(r.colour)}"></i>` : ''}${esc(r.label)}</span>
+      <span class="hbar-track"><span class="hbar-fill" style="width:${Math.max(r.v / max * 100, r.v ? 1.5 : 0)}%"></span></span>
+      <span class="hbar-val">${esc(r.testo)}</span>
+    </div>`).join('')}</div>`;
+}
+
+const tipCollezione = g => `${g.label}: ${plur(g.n, 'pezzo', 'pezzi')} in collezione · stima ${euro(g.valore)}${g.costo ? ` · costo ${euro(g.costo)}` : ''}${g.venduti ? ` · ${plur(g.venduti, 'venduto', 'venduti')}` : ''}`;
+
+// Gruppi ordinati per la misura scelta. Con `piega` i minori confluiscono in "Altri", altrimenti si mostrano solo i primi.
+function barreHtml(gruppi, metrica, { tip = tipCollezione, max = 8, piega = true } = {}) {
   const val = g => (metrica === 'valore' ? g.valore : g.n);
-  const ordinati = piegaAltri([...gruppi].sort((a, b) => val(b) - val(a) || a.label.localeCompare(b.label, 'it')), 8)
+  const ordinati = [...gruppi].sort((a, b) => val(b) - val(a) || a.label.localeCompare(b.label, 'it'));
+  const scelti = (piega ? piegaAltri(ordinati, max) : ordinati.slice(0, max))
     .sort((a, b) => (a.vuoto - b.vuoto) || val(b) - val(a));
-  const max = Math.max(1, ...ordinati.map(val));
-  return `<div class="hbars">${ordinati.map(g => {
-    const tip = `${g.label}: ${plur(g.n, 'pezzo', 'pezzi')} in collezione · stima ${euro(g.valore)}${g.costo ? ` · costo ${euro(g.costo)}` : ''}${g.venduti ? ` · ${g.venduti} venduti` : ''}`;
-    return `<div class="hbar" tabindex="0" data-tip="${esc(tip)}">
-      <span class="hbar-label">${esc(g.label)}</span>
-      <span class="hbar-track"><span class="hbar-fill" style="width:${Math.max(val(g) / max * 100, val(g) ? 1.5 : 0)}%"></span></span>
-      <span class="hbar-val">${metrica === 'valore' ? euro(g.valore) : g.n}</span>
-    </div>`;
-  }).join('')}</div>`;
+  return righeHtml(scelti.map(g => ({
+    label: g.label, colour: g.colour, v: val(g), testo: metrica === 'valore' ? euro(g.valore) : String(g.n), tip: tip(g),
+  })));
+}
+
+// Pezzi in collezione per fascia di stima, dalla prima all'ultima fascia occupata.
+function fasceHtml(stimati) {
+  const limiti = [0, 25, 50, 100, 250, 500, 1000, 2500, 5000, Infinity];
+  const num = n => n.toLocaleString('it-IT');
+  const fasce = limiti.slice(0, -1).map((da, i) => {
+    const a = limiti[i + 1];
+    const p = stimati.filter(it => stimaDi(it) >= da && stimaDi(it) < a);
+    const label = i === 0 ? `Meno di ${num(a)} €` : a === Infinity ? `Da ${num(da)} € in su` : `${num(da)}–${num(a)} €`;
+    return { label, v: p.length, testo: String(p.length), tip: `${label}: ${plur(p.length, 'pezzo', 'pezzi')} · valore ${euro(somma(p, stimaDi))}` };
+  });
+  const primo = fasce.findIndex(f => f.v), ultimo = fasce.findLastIndex(f => f.v);
+  return righeHtml(fasce.slice(primo, ultimo + 1));
+}
+
+// Spesa e incassi anno per anno (al massimo gli ultimi 12 anni).
+function anniDi(tutti) {
+  const anni = new Map();
+  const voce = data => {
+    const k = Number(data.slice(0, 4));
+    if (!anni.has(k)) anni.set(k, { anno: k, spesa: 0, incassi: 0, comprati: 0, venduti: 0 });
+    return anni.get(k);
+  };
+  for (const it of tutti) {
+    if (it.acquired_on) { const a = voce(it.acquired_on); a.comprati++; a.spesa += costoDi(it) ?? 0; }
+    if (it.sold && it.sale?.date) { const a = voce(it.sale.date); a.venduti++; a.incassi += incassoDi(it) ?? 0; }
+  }
+  if (!anni.size) return [];
+  const ultimo = Math.max(...anni.keys()), primo = Math.max(Math.min(...anni.keys()), ultimo - 11);
+  return Array.from({ length: ultimo - primo + 1 }, (_, i) => voce(String(primo + i).padStart(4, '0')));
+}
+function anniHtml(anni) {
+  const max = Math.max(1, ...anni.flatMap(a => [a.spesa, a.incassi]));
+  const barra = (v, classe) => `<span class="hbar-track"><span class="hbar-fill ${classe}" style="width:${Math.max(v / max * 100, v ? 1 : 0)}%"></span></span><span class="hbar-val">${euro(v)}</span>`;
+  return `<div class="abars">${anni.map(a => `
+    <div class="abar" tabindex="0" data-tip="${esc(`${a.anno}: ${plur(a.comprati, 'acquisto', 'acquisti')} per ${euro(a.spesa)} · ${plur(a.venduti, 'vendita', 'vendite')} per ${euro(a.incassi)}`)}">
+      <span class="hbar-label">${a.anno}</span><div class="abar-coppia">${barra(a.spesa, 'neg')}${barra(a.incassi, 'pos')}</div>
+    </div>`).join('')}</div>`;
+}
+
+// Classifiche dei pezzi: ognuna ha i pezzi ammessi, il valore che li ordina e il testo mostrato.
+const DIFF = it => stimaDi(it) - costoDi(it);
+const MARGINE = it => incassoDi(it) - costoDi(it);
+const CRESCITA = it => it.estimates[it.estimates.length - 1].price - it.estimates[0].price;
+const CLASSIFICHE = [
+  { id: 'stima', nome: 'Stima più alta', ok: it => !it.sold && stimaDi(it) != null, val: stimaDi },
+  { id: 'costo', nome: 'Pagati di più', ok: it => costoDi(it) != null, val: costoDi },
+  { id: 'vendita', nome: 'Venduti a più', ok: it => it.sold && incassoDi(it) != null, val: incassoDi },
+  { id: 'guadagno', nome: 'Più rivalutati', ok: it => !it.sold && stimaDi(it) != null && costoDi(it) != null && DIFF(it) > 0, val: DIFF, testo: it => segno(DIFF(it)),
+    sub: it => `costo ${euro(costoDi(it))} → stima ${euro(stimaDi(it))}` },
+  { id: 'perdita', nome: 'Più svalutati', ok: it => !it.sold && stimaDi(it) != null && costoDi(it) != null && DIFF(it) < 0, val: it => -DIFF(it), testo: it => segno(DIFF(it)),
+    sub: it => `costo ${euro(costoDi(it))} → stima ${euro(stimaDi(it))}` },
+  { id: 'crescita', nome: 'Stima cresciuta di più', ok: it => !it.sold && it.estimates.length > 1 && CRESCITA(it) > 0, val: CRESCITA, testo: it => segno(CRESCITA(it)),
+    sub: it => `da ${euro(it.estimates[0].price)} (${dataIt(it.estimates[0].date)}) a ${euro(stimaDi(it))}` },
+  { id: 'margine', nome: 'Vendite migliori', ok: it => it.sold && incassoDi(it) != null && costoDi(it) != null && MARGINE(it) > 0, val: MARGINE, testo: it => segno(MARGINE(it)),
+    sub: it => `costo ${euro(costoDi(it))} → vendita ${euro(incassoDi(it))}` },
+  { id: 'anzianita', nome: 'Da più tempo con te', ok: it => !it.sold && it.acquired_on && it.acquired_on <= oggi(), val: it => giorniTra(it.acquired_on, oggi()),
+    testo: it => durata(giorniTra(it.acquired_on, oggi())), sub: it => `dal ${dataIt(it.acquired_on)}` },
+];
+function classificaHtml(tutti, id) {
+  const c = CLASSIFICHE.find(x => x.id === id);
+  const pezzi = tutti.filter(c.ok).sort((a, b) => c.val(b) - c.val(a)).slice(0, 10);
+  if (!pezzi.length) return '<p class="muted">Nessun pezzo per questa classifica.</p>';
+  return `<ol class="ranking con-foto">${pezzi.map((it, i) => {
+    const sub = [c.sub?.(it) ?? [it.brand, it.colour, it.collection].filter(Boolean).join(' · '), it.sold && !c.id.startsWith('vend') && c.id !== 'margine' ? 'venduto' : ''].filter(Boolean).join(' · ');
+    return `<li><span class="pos">${i + 1}</span>
+      ${it.photos.length ? `<img src="${esc(mini(it.photos[0].url))}" alt="" loading="lazy">` : '<span class="senza-foto" aria-hidden="true"></span>'}
+      <a href="#/pezzo/${it.id}"><strong>${esc(it.name)}</strong>${sub ? `<small>${esc(sub)}</small>` : ''}</a>
+      <span class="price">${esc(c.testo ? c.testo(it) : euro(c.val(it)))}</span></li>`;
+  }).join('')}</ol>`;
+}
+
+// Coppie di etichette presenti insieme su almeno due pezzi in collezione.
+function coppieTag(attivi) {
+  const coppie = new Map();
+  for (const it of attivi) {
+    const t = [...it.tags].sort((a, b) => a.name.localeCompare(b.name, 'it'));
+    for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
+      const k = JSON.stringify([chiaveTag(t[i].name), chiaveTag(t[j].name)]);
+      if (!coppie.has(k)) coppie.set(k, { a: t[i], b: t[j], n: 0 });
+      coppie.get(k).n++;
+    }
+  }
+  return [...coppie.values()].filter(c => c.n > 1).sort((x, y) => y.n - x.n).slice(0, 8);
+}
+function dettaglioTagHtml(gruppi, coppie) {
+  const righe = [...gruppi].sort((a, b) => (a.vuoto - b.vuoto) || b.valore - a.valore || b.n - a.n);
+  return `<div class="viz-tabella"><table>
+      <thead><tr><th>Etichetta</th><th>Pezzi</th><th>Valore</th><th>Stima media</th><th>Costo</th><th>Rivalutazione</th><th>Venduti</th><th>Incassi</th></tr></thead>
+      <tbody>${righe.map(g => `<tr>
+        <td>${g.vuoto ? `<span class="muted">${esc(g.label)}</span>` : tagHtml({ name: g.label, colour: g.colour })}</td>
+        <td>${g.n}</td><td>${euro(g.valore)}</td><td>${g.media == null ? '—' : euro(g.media)}</td><td>${euro(g.costo)}</td>
+        <td>${segnoPct(g.rival)}</td><td>${g.venduti}</td><td>${euro(g.incassi)}</td></tr>`).join('')}</tbody></table></div>
+    ${coppie.length ? `<h3 class="viz-sotto">Spesso insieme</h3>
+      <ul class="coppie">${coppie.map(c => `<li>${tagHtml(c.a)} ${tagHtml(c.b)} <span class="muted">${plur(c.n, 'pezzo', 'pezzi')}</span></li>`).join('')}</ul>` : ''}`;
+}
+
+// Quanto sono complete le schede dei pezzi in collezione.
+function completezzaHtml(attivi) {
+  const campi = [['Foto', it => it.photos.length], ['Stima', it => stimaDi(it) != null], ['Prezzo d\'acquisto', it => costoDi(it) != null],
+    ['Data d\'acquisto', it => it.acquired_on], ['Etichette', it => it.tags.length], ['Collezione', it => it.collection],
+    ['Conservazione', it => it.condition], ['Posizione', it => it.location],
+    ['Misure', it => [it.height_cm, it.width_cm, it.depth_cm].some(x => x != null)], ['Peso', it => it.weight_g != null]];
+  return righeHtml(campi.map(([label, f]) => {
+    const n = attivi.filter(f).length, manca = attivi.length - n;
+    return { label, v: n, testo: percento(n, attivi.length), tip: `${label}: ${n} su ${attivi.length}${manca ? ` · ${manca === 1 ? 'ne manca 1' : `ne mancano ${manca}`}` : ' · completo'}` };
+  }).sort((a, b) => b.v - a.v), attivi.length);
 }
 
 // Barre divergenti attorno allo zero: stima meno costo, per collezione.
@@ -2894,6 +3095,29 @@ function serieMensile(pezzi) {
     delta.set(mese(it.acquired_on), (delta.get(mese(it.acquired_on)) || 0) + 1);
     if (it.sold && it.sale?.date) delta.set(mese(it.sale.date), (delta.get(mese(it.sale.date)) || 0) - 1);
   }
+  return accumula(delta);
+}
+
+// Valore stimato mese per mese: ogni pezzo vale la sua ultima stima fino a quel momento, dall'acquisto alla vendita.
+function serieValore(pezzi) {
+  const delta = new Map();
+  const somma = (data, v) => delta.set(data.slice(0, 7), (delta.get(data.slice(0, 7)) || 0) + v);
+  for (const it of pezzi) {
+    if (it.sold && !it.sale?.date) continue;
+    let attuale = 0;
+    for (const s of it.estimates) {
+      const data = it.acquired_on > s.date ? it.acquired_on : s.date;
+      if (it.sold && data > it.sale.date) break;
+      somma(data, s.price - attuale);
+      attuale = s.price;
+    }
+    if (it.sold && attuale) somma(it.sale.date, -attuale);
+  }
+  return accumula(delta);
+}
+
+// Dalle variazioni per mese (AAAA-MM) al totale progressivo, senza salti, almeno fino a oggi.
+function accumula(delta) {
   if (!delta.size) return [];
   const mesi = [...delta.keys()].sort();
   let [y, m] = mesi[0].split('-').map(Number);
@@ -2902,7 +3126,7 @@ function serieMensile(pezzi) {
   let tot = 0;
   for (;;) {
     const k = `${y}-${String(m).padStart(2, '0')}`;
-    tot += delta.get(k) || 0;
+    tot = Math.round((tot + (delta.get(k) || 0)) * 100) / 100;
     serie.push({ k, v: tot, d: delta.get(k) || 0 });
     if (k >= fine) break;
     if (++m > 12) { m = 1; y++; }
@@ -2913,11 +3137,19 @@ const etichettaMese = (k, lungo) => new Date(Number(k.slice(0, 4)), Number(k.sli
   .toLocaleDateString('it-IT', lungo ? { month: 'long', year: 'numeric' } : { month: 'short', year: '2-digit' });
 
 // Linea a gradini disegnata sulla larghezza reale, con mirino e tooltip.
-function disegnaAndamento(box, serie) {
+const ASSE_PEZZI = {
+  nome: 'Pezzi in collezione', margine: 34, testo: v => plur(v, 'pezzo', 'pezzi'), delta: d => `${d > 0 ? '+' : '−'}${Math.abs(d)}`, tacca: v => v,
+  passo: max => (max <= 5 ? 1 : Math.ceil(max / 4 / 5) * 5 || 1),
+};
+const ASSE_EURO = {
+  nome: 'Valore stimato', margine: 62, testo: euro, delta: segno, tacca: v => `${v.toLocaleString('it-IT')} €`,
+  passo: max => { const p = 10 ** Math.floor(Math.log10(max / 4)); return Math.max(1, [1, 2, 5, 10].find(m => m * p >= max / 4) * p); },
+};
+function disegnaAndamento(box, serie, asse = ASSE_PEZZI) {
   const W = Math.max(260, box.clientWidth), H = 210;
-  const pad = { l: 34, r: 12, t: 12, b: 26 };
+  const pad = { l: asse.margine, r: 12, t: 12, b: 26 };
   const max = Math.max(1, ...serie.map(p => p.v));
-  const passo = max <= 5 ? 1 : Math.ceil(max / 4 / 5) * 5 || 1;
+  const passo = asse.passo(max);
   const yMax = Math.ceil(max / passo) * passo;
   const n = serie.length;
   const x = i => pad.l + (n === 1 ? (W - pad.l - pad.r) / 2 : i / (n - 1) * (W - pad.l - pad.r));
@@ -2927,7 +3159,7 @@ function disegnaAndamento(box, serie) {
   const griglia = [];
   for (let v = 0; v <= yMax; v += passo) {
     griglia.push(`<line class="viz-grid" x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}"/>
-      <text class="viz-tick" x="${pad.l - 8}" y="${y(v)}" text-anchor="end" dominant-baseline="middle">${v}</text>`);
+      <text class="viz-tick" x="${pad.l - 8}" y="${y(v)}" text-anchor="end" dominant-baseline="middle">${asse.tacca(v)}</text>`);
   }
   // Etichette dei mesi distanziate almeno 64px, sempre la prima e l'ultima.
   const tacche = [0];
@@ -2935,7 +3167,7 @@ function disegnaAndamento(box, serie) {
   if (n > 1) tacche.push(n - 1);
   const mesi = tacche.map(i => `<text class="viz-tick" x="${x(i)}" y="${H - 6}" text-anchor="${i === 0 && n > 1 ? 'start' : i === n - 1 && n > 1 ? 'end' : 'middle'}">${etichettaMese(serie[i].k)}</text>`);
   box.innerHTML = `<svg class="viz-svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img"
-      aria-label="Pezzi in collezione nel tempo: da ${serie[0].v} a ${serie[n - 1].v}">
+      aria-label="${asse.nome} nel tempo: da ${asse.testo(serie[0].v)} a ${asse.testo(serie[n - 1].v)}">
     ${griglia.join('')}${mesi.join('')}
     <path class="viz-line" d="${d}"/>
     <circle class="viz-dot-end" cx="${x(n - 1)}" cy="${y(serie[n - 1].v)}" r="4"/>
@@ -2952,7 +3184,7 @@ function disegnaAndamento(box, serie) {
     cross.querySelector('line').setAttribute('x2', x(i));
     cross.querySelector('circle').setAttribute('cx', x(i));
     cross.querySelector('circle').setAttribute('cy', y(p.v));
-    mostraTip(`${etichettaMese(p.k, true)}: ${plur(p.v, 'pezzo', 'pezzi')}${p.d ? ` (${p.d > 0 ? '+' : '−'}${Math.abs(p.d)} nel mese)` : ''}`,
+    mostraTip(`${etichettaMese(p.k, true)}: ${asse.testo(p.v)}${p.d ? ` (${asse.delta(p.d)} nel mese)` : ''}`,
       r.left + x(i), r.top + y(p.v));
   };
   const esci = () => { cross.hidden = true; nascondiTip(); };
@@ -2979,19 +3211,134 @@ function mostraTip(testo, cx, cy) {
 }
 function nascondiTip() { const t = $('#viz-tip'); if (t) t.hidden = true; }
 
+// Statistiche sui pacchi: riquadri, stati, spedizioni per mese, vettori, destinatari e pacchi di maggior valore.
+function pacchiHtml(pacchi, pannello, stat) {
+  const spediti = pacchi.filter(p => p.shipped);
+  const nPezzi = somma(spediti, p => p.items.length);
+  const tempi = (da, a) => spediti.filter(p => p[da] && p[a] && p[a] >= p[da]).map(p => giorniTra(p[da], p[a]));
+  const preparazione = tempi('created_on', 'shipped_on'), consegna = tempi('shipped_on', 'received_on');
+  const daIncassare = spediti.filter(p => p.remaining > 0);
+  const scontati = spediti.filter(p => p.discount), addebitati = spediti.filter(p => p.shipping_cost);
+  const rettifiche = spediti.flatMap(p => p.items).filter(i => i.original_price != null);
+  const diffRettifiche = somma(rettifiche, i => (i.price ?? 0) - i.original_price);
+  const inMedia = (t, uno, molti) => (t.length ? `in media, su ${plur(t.length, uno, molti)}` : 'servono le date');
+  const tempo = t => (t.length ? durata(Math.round(media(t))) : '—');
+
+  const perStato = STATI_PACCO.map(({ k, label }) => {
+    const p = pacchi.filter(x => x.status === k);
+    return { label, v: p.length, testo: String(p.length), tip: `${label}: ${plur(p.length, 'pacco', 'pacchi')} · valore ${euro(somma(p, x => x.total))}` };
+  });
+  // Ultimi 12 mesi, compresi quelli senza spedizioni.
+  const [y, m] = oggi().split('-').map(Number);
+  const perMese = Array.from({ length: 12 }, (_, i) => {
+    const d = new Date(y, m - 12 + i, 1), k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const p = spediti.filter(x => x.shipped_on.startsWith(k));
+    return { label: etichettaMese(k), v: p.length, testo: String(p.length), tip: `${etichettaMese(k, true)}: ${plur(p.length, 'pacco', 'pacchi')} · ${plur(somma(p, x => x.items.length), 'pezzo', 'pezzi')} · valore ${euro(somma(p, x => x.total))}` };
+  });
+  const maggiori = [...spediti].sort((a, b) => b.total - a.total).slice(0, 5);
+
+  return `<h2 class="sez-titolo">Pacchi</h2>
+    <div class="stats stats-3">
+      ${stat('Pacchi spediti', spediti.length, pacchi.length > spediti.length ? `${pacchi.length - spediti.length} ancora da spedire` : 'nessuno in attesa')}
+      ${stat('Valore spedito', euro(somma(spediti, p => p.total)), spediti.length ? `${euro(somma(spediti, p => p.total) / spediti.length)} in media a pacco` : '')}
+      ${stat('Da incassare', euro(somma(daIncassare, p => p.remaining)), daIncassare.length ? `da ${plur(daIncassare.length, 'pacco spedito', 'pacchi spediti')}` : 'tutto saldato')}
+      ${stat('Pezzi per pacco', spediti.length ? (nPezzi / spediti.length).toLocaleString('it-IT', { maximumFractionDigits: 1 }) : '—', `${plur(nPezzi, 'pezzo spedito', 'pezzi spediti')} in tutto`)}
+      ${stat('Tempo di preparazione', tempo(preparazione), inMedia(preparazione, 'pacco spedito', 'pacchi spediti'))}
+      ${stat('Tempo di consegna', tempo(consegna), inMedia(consegna, 'pacco ricevuto', 'pacchi ricevuti'))}
+      ${stat('Sconti concessi', euro(somma(scontati, p => p.discount)), `su ${plur(scontati.length, 'pacco', 'pacchi')}`)}
+      ${stat('Spedizioni addebitate', euro(somma(addebitati, p => p.shipping_cost)), `su ${plur(addebitati.length, 'pacco', 'pacchi')}`)}
+      ${stat('Rettifiche di prezzo', segno(diffRettifiche), `su ${plur(rettifiche.length, 'pezzo', 'pezzi')} dopo la spedizione`, classeSegno(diffRettifiche))}
+    </div>
+    <div class="viz-grid-layout">
+      <section class="panel viz-panel"><h2>Pacchi per stato</h2>${righeHtml(perStato)}</section>
+      <section class="panel viz-panel"><h2>Pacchi spediti, ultimi 12 mesi</h2>${righeHtml(perMese)}</section>
+      ${spediti.length ? `${pannello('carrier')}${pannello('recipient')}
+      <section class="panel viz-panel viz-wide"><h2>Pacchi di maggior valore</h2>
+        <ol class="ranking">${maggiori.map((p, i) => `<li><span class="pos">${i + 1}</span>
+          <a href="#/pacco/${p.id}"><strong>${esc(p.name || `Pacco n. ${p.id}`)}</strong> <small class="muted">${esc([p.recipient_name, plur(p.items.length, 'pezzo', 'pezzi'), dataIt(p.shipped_on)].filter(Boolean).join(' · '))}</small></a>
+          <span class="price">${euro(p.total)}</span></li>`).join('')}</ol>
+      </section>` : ''}
+    </div>`;
+}
+
 let chiudiRiepilogo = null;
 async function riepilogo() {
   chiudiRiepilogo?.();
-  const [s, tutti] = await Promise.all([api('/api/summary'), api('/api/items?filter=all')]);
+  const [s, tutti, pacchi] = await Promise.all([api('/api/summary'), api('/api/items?filter=all'), api('/api/packages')]);
   const margineClasse = s.margin > 0 ? 'positive' : s.margin < 0 ? 'negative' : '';
   const attivi = tutti.filter(it => !it.sold);
   const conStima = attivi.filter(it => stimaDi(it) != null);
   const conCosto = attivi.filter(it => it.acquisition_price != null);
   const confronto = attivi.filter(it => stimaDi(it) != null && it.acquisition_price);
-  const costoConfronto = confronto.reduce((t, it) => t + it.acquisition_price, 0);
-  const rival = costoConfronto ? (confronto.reduce((t, it) => t + stimaDi(it), 0) - costoConfronto) / costoConfronto : 0;
+  const rival = rivalutazione(attivi);
   const serie = serieMensile(tutti);
   const senzaData = tutti.filter(it => !it.acquired_on).length;
+  const valore = serieValore(tutti);
+
+  // Curiosità sulla collezione.
+  const unAnnoFa = `${Number(oggi().slice(0, 4)) - 1}${oggi().slice(4)}`;
+  const articoli = new Set(attivi.map(it => it.name.trim().toLocaleLowerCase('it'))).size;
+  const perStima = conStima.map(stimaDi).sort((a, b) => b - a);
+  const nTop = Math.ceil(perStima.length / 10);
+  const totStima = perStima.reduce((a, b) => a + b, 0);
+  const recenti = tutti.filter(it => it.acquired_on > unAnnoFa && it.acquired_on <= oggi());
+  const mesiAcquisto = new Map();
+  for (const it of tutti) if (it.acquired_on) mesiAcquisto.set(it.acquired_on.slice(0, 7), (mesiAcquisto.get(it.acquired_on.slice(0, 7)) || 0) + 1);
+  const record = [...mesiAcquisto].sort((a, b) => b[1] - a[1] || b[0].localeCompare(a[0]))[0];
+  const stimeVecchie = conStima.filter(it => it.latest_estimate.date < unAnnoFa).length;
+
+  // Vendite.
+  const venduti = tutti.filter(it => it.sold);
+  const conPrezzo = venduti.filter(it => incassoDi(it) != null);
+  const conMargine = conPrezzo.filter(it => costoDi(it) != null);
+  const tenuta = venduti.filter(it => it.acquired_on && it.sale?.date >= it.acquired_on).map(it => giorniTra(it.acquired_on, it.sale.date));
+  const venditaStima = conPrezzo.filter(it => stimaDi(it));
+  const scarto = venditaStima.length ? somma(venditaStima, incassoDi) / somma(venditaStima, stimaDi) - 1 : null;
+
+  const spediti = pacchi.filter(p => p.shipped);
+  const anni = anniDi(tutti);
+  const gruppiTag = raggruppaTag(tutti);
+  const usaTag = gruppiTag.some(g => !g.vuoto);
+
+  // Pannelli a barre con scelta della misura: pezzi oppure importo.
+  const perCampo = (titolo, campo, vuoto) => ({ titolo, gruppi: raggruppa(attivi, campo, vuoto) });
+  const perPersona = (titolo, pezzi, nomeDi, importo, misura, vuoto, unita = ['pezzo', 'pezzi']) => {
+    const gruppi = new Map();
+    for (const it of pezzi) {
+      const nome = (nomeDi(it) || '').trim(), k = nome.toLocaleLowerCase('it');
+      if (!gruppi.has(k)) gruppi.set(k, { label: nome || vuoto, vuoto: !nome, n: 0, valore: 0, costo: 0, venduti: 0 });
+      const g = gruppi.get(k);
+      g.n++;
+      g.valore += importo(it) ?? 0;
+    }
+    return { titolo, misura, unita: unita[1], gruppi: [...gruppi.values()], opzioni: { tip: g => `${g.label}: ${plur(g.n, ...unita)} · ${misura.toLowerCase()} ${euro(g.valore)}` } };
+  };
+  const pannelli = {
+    brand: perCampo('Per brand', 'brand', 'Senza brand'),
+    collection: perCampo('Per collezione', 'collection', 'Senza collezione'),
+    colour: perCampo('Per colore', 'colour', 'Senza colore'),
+    condition: perCampo('Per stato di conservazione', 'condition', 'Non indicato'),
+    location: perCampo('Per posizione', 'location', 'Non indicata'),
+    tag: { titolo: 'Per etichetta', gruppi: gruppiTag.filter(g => g.n), opzioni: { max: 12, piega: false } },
+    seller: perPersona('Per venditore', tutti, it => it.seller, costoDi, 'Spesa', 'Non indicato'),
+    buyer: perPersona('Per acquirente', venduti, it => it.sale?.buyer, incassoDi, 'Incassi', 'Non indicato'),
+    carrier: perPersona('Pacchi per vettore', spediti, p => p.carrier, p => p.total, 'Valore', 'Non indicato', ['pacco', 'pacchi']),
+    recipient: perPersona('Pacchi per destinatario', spediti, p => p.recipient_name, p => p.total, 'Valore', 'Non indicato', ['pacco', 'pacchi']),
+  };
+  const pannello = (id, nota = '') => {
+    const p = pannelli[id];
+    return `<section class="panel viz-panel" data-pannello="${id}">
+        <div class="viz-head">
+          <h2>${p.titolo}</h2>
+          <div class="viz-seg" role="group" aria-label="Misura">
+            <button type="button" data-metrica="n" class="on" aria-pressed="true">${p.unita === 'pacchi' ? 'Pacchi' : 'Pezzi'}</button>
+            <button type="button" data-metrica="valore" aria-pressed="false">${p.misura || 'Valore'}</button>
+          </div>
+        </div>
+        ${nota ? `<p class="muted small">${nota}</p>` : ''}
+        <div class="viz-body">${p.gruppi.length ? barreHtml(p.gruppi, 'n', p.opzioni) : '<p class="muted">Nessun pezzo.</p>'}</div>
+      </section>`;
+  };
 
   const stat = (label, value, sub = '', extra = '') => `
     <div class="stat ${extra}"><span class="label">${label}</span><span class="value">${value}</span>${sub ? `<span class="sub">${esc(sub)}</span>` : ''}</div>`;
@@ -3018,23 +3365,37 @@ async function riepilogo() {
     </div>
 
     <section class="panel" style="margin-bottom:16px">
-      <h2>I più preziosi</h2>
-      ${s.top.length
-        ? `<ol class="ranking">${s.top.map((t, i) => `
-            <li><span class="pos">${i + 1}</span><a href="#/pezzo/${t.id}"><strong>${esc(t.name)}</strong></a><span class="price">${euro(t.value)}</span></li>`).join('')}</ol>`
-        : '<p class="muted">Nessuna stima ancora.</p>'}
+      <h2>Classifiche</h2>
+      <div class="classifiche" role="group" aria-label="Classifica">${CLASSIFICHE.map((c, i) => `
+        <button type="button" class="chip ${i ? '' : 'on'}" data-classifica="${c.id}" aria-pressed="${!i}">${c.nome}</button>`).join('')}</div>
+      <div id="classifica">${classificaHtml(tutti, CLASSIFICHE[0].id)}</div>
     </section>
 
     <h2 class="sez-titolo">Statistiche</h2>
     <div class="stats stats-3">
       ${stat('Stima media', attivi.length && conStima.length ? euro(conStima.reduce((t, it) => t + stimaDi(it), 0) / conStima.length) : '?', `su ${plur(conStima.length, 'pezzo stimato', 'pezzi stimati')}`)}
       ${stat('Prezzo medio d\'acquisto', conCosto.length ? euro(conCosto.reduce((t, it) => t + it.acquisition_price, 0) / conCosto.length) : '?', `su ${plur(conCosto.length, 'pezzo', 'pezzi')} con prezzo`)}
-      ${stat('Rivalutazione', confronto.length ? `${rival >= 0 ? '+' : '−'}${Math.abs(Math.round(rival * 100))}%` : '—',
-        confronto.length ? `stima vs costo su ${plur(confronto.length, 'pezzo', 'pezzi')}` : 'servono stima e costo', confronto.length ? (rival > 0 ? 'positive' : rival < 0 ? 'negative' : '') : '')}
+      ${stat('Rivalutazione', segnoPct(rival), rival == null ? 'servono stima e costo' : `stima vs costo su ${plur(confronto.length, 'pezzo', 'pezzi')}`, classeSegno(rival))}
       ${stat('Con scatola', percento(attivi.filter(it => it.has_box).length, attivi.length), `${attivi.filter(it => it.has_box).length} di ${attivi.length}`)}
       ${stat('Con foto', percento(attivi.filter(it => it.photos.length).length, attivi.length), `${attivi.filter(it => it.photos.length).length} di ${attivi.length}`)}
       ${stat('Senza stima', s.without_estimate, s.without_estimate ? 'da valutare' : 'tutti stimati')}
+      ${stat('Stima mediana', conStima.length ? euro(mediana(perStima)) : '—', 'metà dei pezzi vale di più, metà di meno')}
+      ${stat('Concentrazione', totStima ? percento(perStima.slice(0, nTop).reduce((a, b) => a + b, 0), totStima) : '—', totStima ? `del valore ${nTop === 1 ? 'nel pezzo più prezioso' : `nei ${nTop} pezzi più preziosi`}` : 'nessuna stima')}
+      ${stat('Articoli diversi', articoli, attivi.length > articoli ? `${plur(attivi.length - articoli, 'copia', 'copie')} in più dello stesso articolo` : 'nessun doppione')}
+      ${stat('Ultimi 12 mesi', plur(recenti.length, 'acquisto', 'acquisti'), `per ${euro(somma(recenti, costoDi))}`)}
+      ${stat('Mese record', record ? etichettaMese(record[0], true) : '—', record ? plur(record[1], 'acquisto', 'acquisti') : 'servono le date d\'acquisto')}
+      ${stat('Stime da aggiornare', stimeVecchie, 'più vecchie di un anno')}
     </div>
+
+    ${venduti.length ? `<h2 class="sez-titolo">Vendite</h2>
+    <div class="stats stats-3">
+      ${stat('Prezzo medio di vendita', conPrezzo.length ? euro(somma(conPrezzo, incassoDi) / conPrezzo.length) : '—', `su ${plur(conPrezzo.length, 'vendita', 'vendite')} con prezzo`)}
+      ${stat('Margine medio', conMargine.length ? segno(somma(conMargine, MARGINE) / conMargine.length) : '—', conMargine.length ? `a pezzo, su ${plur(conMargine.length, 'vendita', 'vendite')} con costo` : 'servono costo e prezzo', conMargine.length ? classeSegno(somma(conMargine, MARGINE)) : '')}
+      ${stat('Vendite in guadagno', percento(conMargine.filter(it => MARGINE(it) > 0).length, conMargine.length), `${conMargine.filter(it => MARGINE(it) > 0).length} di ${conMargine.length}`)}
+      ${stat('Tempo prima della vendita', tenuta.length ? durata(Math.round(media(tenuta))) : '—', tenuta.length ? `in media, su ${plur(tenuta.length, 'pezzo', 'pezzi')}` : 'servono le date')}
+      ${stat('Vendita rispetto alla stima', segnoPct(scarto), scarto == null ? 'servono stima e prezzo' : `su ${plur(venditaStima.length, 'pezzo stimato', 'pezzi stimati')}`, classeSegno(scarto))}
+      ${stat('Quota venduta', percento(venduti.length, tutti.length), `${venduti.length} di ${plur(tutti.length, 'pezzo', 'pezzi')} catalogati`)}
+    </div>` : ''}
 
     <div class="viz-grid-layout">
       <section class="panel viz-panel viz-wide">
@@ -3048,19 +3409,36 @@ async function riepilogo() {
                </tbody></table></details>`
           : '<p class="muted">Aggiungi la data d\'acquisto ai pezzi per vedere l\'andamento.</p>'}
       </section>
-      ${[['brand', 'Per brand', 'Senza brand'], ['collection', 'Per collezione', 'Senza collezione'],
-         ['colour', 'Per colore', 'Senza colore'], ['condition', 'Per stato di conservazione', 'Non indicato']]
-        .map(([campo, titolo, vuoto]) => `
-      <section class="panel viz-panel" data-campo="${campo}" data-vuoto="${esc(vuoto)}">
-        <div class="viz-head">
-          <h2>${titolo}</h2>
-          <div class="viz-seg" role="group" aria-label="Misura">
-            <button type="button" data-metrica="n" class="on" aria-pressed="true">Pezzi</button>
-            <button type="button" data-metrica="valore" aria-pressed="false">Valore</button>
-          </div>
-        </div>
-        <div class="viz-body">${attivi.length ? barreHtml(raggruppa(attivi, campo, vuoto), 'n') : '<p class="muted">Nessun pezzo in collezione.</p>'}</div>
-      </section>`).join('')}
+      <section class="panel viz-panel viz-wide">
+        <h2>Valore stimato nel tempo</h2>
+        ${valore.length
+          ? `<p class="muted small">Ogni pezzo conta con la sua ultima stima fino a quel mese, dall'acquisto alla vendita.</p>
+             <div id="viz-valore" class="viz-box"></div>
+             <details class="viz-dati"><summary>Mostra i dati</summary>
+               <table><thead><tr><th>Mese</th><th>Variazione</th><th>Totale</th></tr></thead><tbody>
+               ${valore.filter(p => p.d).map(p => `<tr><td>${etichettaMese(p.k, true)}</td><td>${segno(p.d)}</td><td>${euro(p.v)}</td></tr>`).join('')}
+               </tbody></table></details>`
+          : '<p class="muted">Aggiungi una stima ai pezzi per vedere l\'andamento.</p>'}
+      </section>
+      <section class="panel viz-panel">
+        <h2>Spesa e incassi per anno</h2>
+        ${anni.length
+          ? `<p class="muted small">Solo acquisti e vendite con la data.<span class="viz-key"><i class="neg"></i>spesa</span> <span class="viz-key"><i class="pos"></i>incassi</span></p>${anniHtml(anni)}`
+          : '<p class="muted">Servono le date d\'acquisto o di vendita.</p>'}
+      </section>
+      <section class="panel viz-panel">
+        <h2>Pezzi per fascia di stima</h2>
+        ${conStima.length ? fasceHtml(conStima) : '<p class="muted">Nessuna stima ancora.</p>'}
+      </section>
+      ${['brand', 'collection', 'colour', 'condition'].map(c => pannello(c)).join('')}
+      ${usaTag ? `${pannello('tag', `Un pezzo con più etichette conta in ognuna${gruppiTag.filter(g => g.n).length > 12 ? '. Le prime 12' : ''}.`)}` : ''}
+      ${pannello('location')}
+      ${usaTag ? `<section class="panel viz-panel viz-wide">
+        <h2>Etichette nel dettaglio</h2>
+        ${dettaglioTagHtml(gruppiTag, coppieTag(attivi))}
+      </section>` : ''}
+      ${tutti.some(it => it.seller) ? pannello('seller', 'Tutti gli acquisti, anche i pezzi poi venduti.') : ''}
+      ${venduti.some(it => it.sale?.buyer) ? pannello('buyer') : ''}
       <section class="panel viz-panel viz-wide">
         <h2>Stima rispetto al costo, per collezione</h2>
         ${confronto.length
@@ -3068,7 +3446,14 @@ async function riepilogo() {
              ${divergentiHtml(raggruppa(confronto, 'collection', 'Senza collezione'))}`
           : '<p class="muted">Servono pezzi con sia la stima sia il prezzo d\'acquisto.</p>'}
       </section>
+      ${attivi.length ? `<section class="panel viz-panel viz-wide">
+        <h2>Schede complete</h2>
+        <p class="muted small">Quanti pezzi in collezione hanno ogni informazione compilata.</p>
+        ${completezzaHtml(attivi)}
+      </section>` : ''}
     </div>
+
+    ${pacchi.length ? pacchiHtml(pacchi, pannello, stat) : ''}
 
     <section class="panel" style="margin-top:16px">
       <h2>Backup</h2>
@@ -3093,11 +3478,18 @@ async function riepilogo() {
   window.addEventListener('hashchange', () => chiudiRiepilogo?.(), { signal: fine.signal });
   const app = $('#app');
   app.addEventListener('click', e => {
+    const c = e.target.closest('[data-classifica]');
+    if (c) {
+      app.querySelectorAll('[data-classifica]').forEach(x => { x.classList.toggle('on', x === c); x.setAttribute('aria-pressed', x === c); });
+      $('#classifica').innerHTML = classificaHtml(tutti, c.dataset.classifica);
+      return;
+    }
     const b = e.target.closest('[data-metrica]');
     if (!b) return;
     const pan = b.closest('.viz-panel');
     pan.querySelectorAll('[data-metrica]').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); });
-    pan.querySelector('.viz-body').innerHTML = barreHtml(raggruppa(attivi, pan.dataset.campo, pan.dataset.vuoto), b.dataset.metrica);
+    const p = pannelli[pan.dataset.pannello];
+    if (p.gruppi.length) pan.querySelector('.viz-body').innerHTML = barreHtml(p.gruppi, b.dataset.metrica, p.opzioni);
   }, { signal: fine.signal });
   const tipDa = el => { const r = el.getBoundingClientRect(); mostraTip(el.dataset.tip, r.left + r.width / 2, r.top); };
   app.addEventListener('pointerover', e => { const el = e.target.closest('[data-tip]'); if (el) tipDa(el); }, { signal: fine.signal });
@@ -3105,11 +3497,12 @@ async function riepilogo() {
   app.addEventListener('focusin', e => { const el = e.target.closest('[data-tip]'); if (el) tipDa(el); }, { signal: fine.signal });
   app.addEventListener('focusout', nascondiTip, { signal: fine.signal });
   window.addEventListener('scroll', nascondiTip, { passive: true, signal: fine.signal });
-  const box = $('#viz-andamento');
-  if (box) {
-    disegnaAndamento(box, serie);
+  for (const [sel, dati, asse] of [['#viz-andamento', serie, ASSE_PEZZI], ['#viz-valore', valore, ASSE_EURO]]) {
+    const box = $(sel);
+    if (!box) continue;
+    disegnaAndamento(box, dati, asse);
     let w = box.clientWidth;
-    window.addEventListener('resize', () => { if (box.clientWidth !== w) { w = box.clientWidth; disegnaAndamento(box, serie); } }, { signal: fine.signal });
+    window.addEventListener('resize', () => { if (box.clientWidth !== w) { w = box.clientWidth; disegnaAndamento(box, dati, asse); } }, { signal: fine.signal });
   }
 
   $('#cancella-tutto').addEventListener('click', confermaCancellazioneTotale);

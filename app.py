@@ -75,6 +75,7 @@ def _git_version() -> str | None:
     return None
 
 
+REPO_URL = "https://github.com/valerio-vaccaro/thuncat"  # repository pubblico, citato nei PDF
 VERSION = _git_version()  # calcolata all'avvio: dopo un aggiornamento serve riavviare
 
 
@@ -1562,7 +1563,7 @@ def package_note_download(pid: int):
     p = _package_out(db, _fetch_package(db, pid))
     # ?blocco=1: nota senza i prezzi dei singoli pezzi, sconto e spedizione, solo con il totale a blocco.
     a_blocco = request.args.get("blocco", "").lower() in ("1", "true", "si", "sì")
-    pdf = package_pdf(p, UPLOAD_DIR, PACKAGE_STATUSES, STATUS_LABELS, a_blocco=a_blocco)
+    pdf = package_pdf(p, UPLOAD_DIR, PACKAGE_STATUSES, STATUS_LABELS, REPO_URL, VERSION, a_blocco=a_blocco)
     return send_file(io.BytesIO(pdf), mimetype="application/pdf", as_attachment=True,
                      download_name=f"pacco-{pid}{'-blocco' if a_blocco else ''}-{date.today().isoformat()}.pdf")
 
