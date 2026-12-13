@@ -642,7 +642,7 @@ async function dettaglio(id) {
       <section class="panel panel-reserved">
         <h2>Prenotato</h2>
         <p>È nel <a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>, preparato e non ancora spedito${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
-        <p class="hint">Per questo è in archivio. Diventa venduto quando confermi la spedizione del pacco.</p>
+        <p class="hint">Per questo è in archivio. Diventa venduto quando il pacco passa a «Spedito».</p>
       </section>` : !it.sold && it.package ? `
       <section class="panel">
         <h2>In un pacco</h2>
@@ -664,7 +664,7 @@ async function dettaglio(id) {
       </section>
       <div class="actions">
         <a class="btn primary" href="#/modifica/${it.id}">Modifica</a>
-        ${!it.sold && !it.package ? `<a class="btn soft" href="#/pacco/nuovo?pezzo=${it.id}">Prenota</a>` : ''}
+        ${!it.sold && !it.package ? '<button class="btn soft" id="aggiungi-a-pacco" type="button">📦 Aggiungi a un pacco</button>' : ''}
         <button class="btn danger" id="elimina" type="button">Elimina</button>
       </div>
     </div>`);
@@ -704,6 +704,19 @@ async function dettaglio(id) {
     }
   }));
 
+  $('#aggiungi-a-pacco')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const pacchi = await api('/api/packages');
+      if (btn.isConnected) sceltaPacco(it, pacchi.filter(p => !p.shipped));
+    } catch (err) {
+      toast(err.message, 'errore');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $('#elimina').addEventListener('click', async () => {
     if (!confirm(`Eliminare "${it.name}" e tutte le sue foto? L'operazione non si può annullare.`)) return;
     try {
@@ -731,6 +744,33 @@ async function moduloPezzo(id) {
   const est = it?.latest_estimate;
   const s = it?.sale;
   const v = (campo, fallback = '') => esc(it ? (it[campo] ?? '') : fallback);
+  // Si vende solo con un pacco: qui si correggono le sole vendite senza pacco, registrate in passato.
+  const linkPacco = it?.package ? `<a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>` : '';
+  const vendita = it?.sold && !it.package ? `
+      <section class="panel">
+        <label class="switch">
+          <input type="checkbox" name="sold" id="venduto" checked>
+          <span class="track"></span>
+          <span>Pezzo venduto (passa all'archivio)</span>
+        </label>
+        <div id="vendita" class="sale-fields grid-2">
+          <label class="field">Venduto a (€)
+            <input name="sale_price" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(s?.price ?? '')}">
+          </label>
+          <label class="field">Data di vendita
+            <input name="sale_date" type="date" value="${orDefault(s?.date, oggi())}">
+          </label>
+          <label class="field full">Ricevuto da (acquirente)
+            <input name="buyer" type="text" autocomplete="off" value="${esc(s?.buyer ?? '')}">
+          </label>
+        </div>
+      </section>` : `
+      <section class="panel">
+        <h2>Vendita</h2>
+        <p class="hint">${it?.sold ? `Venduto con il ${linkPacco}: prezzo, data e acquirente si modificano dal pacco.`
+          : linkPacco ? `È nel ${linkPacco}: diventa venduto quando il pacco passa a «Spedito».`
+          : 'Per venderlo, salva il pezzo e poi usa «Aggiungi a un pacco» nella sua scheda: diventa venduto quando il pacco passa a «Spedito».'}</p>
+      </section>`;
 
 
   render(`
@@ -850,24 +890,7 @@ async function moduloPezzo(id) {
         <p class="hint">Ogni modifica di prezzo o data viene salvata nello storico delle stime.</p>
       </section>
 
-      <section class="panel">
-        <label class="switch">
-          <input type="checkbox" name="sold" id="venduto" ${it?.sold ? 'checked' : ''}>
-          <span class="track"></span>
-          <span>Pezzo venduto (passa all'archivio)</span>
-        </label>
-        <div id="vendita" class="sale-fields grid-2" ${it?.sold ? '' : 'hidden'}>
-          <label class="field">Venduto a (€)
-            <input name="sale_price" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(s?.price ?? '')}">
-          </label>
-          <label class="field">Data di vendita
-            <input name="sale_date" type="date" value="${orDefault(s?.date, oggi())}">
-          </label>
-          <label class="field full">Ricevuto da (acquirente)
-            <input name="buyer" type="text" autocomplete="off" value="${esc(s?.buyer ?? '')}">
-          </label>
-        </div>
-      </section>
+      ${vendita}
 
       <div class="form-bar">
         <a class="btn ghost" href="${id ? `#/pezzo/${id}` : '#/pezzi/collezione'}">Annulla</a>
@@ -1131,7 +1154,7 @@ let chiudiIncolla = null;
 function bindModulo(id) {
   const form = $('#modulo');
   for (const field of ['name', 'brand', 'colour', 'collection', 'seller', 'buyer', 'location']) {
-    attachCombo(form.elements[field], field);
+    if (form.elements[field]) attachCombo(form.elements[field], field); // l'acquirente c'è solo nelle vendite senza pacco
   }
 
   const aggiungiFile = async files => {
@@ -1260,7 +1283,7 @@ function bindModulo(id) {
     if (!form.elements.colour.value) form.elements.colour.value = noto.colour || '';
   });
 
-  form.elements.sold.addEventListener('change', () => {
+  form.elements.sold?.addEventListener('change', () => {
     const on = form.elements.sold.checked;
     $('#vendita').hidden = !on;
     if (on && !form.elements.sale_date.value) form.elements.sale_date.value = oggi();
@@ -1566,6 +1589,9 @@ function rigaTabella(it, condizioni) {
   const numero = (nome, valore) => `<td><input type="number" inputmode="decimal" step="any" min="0" data-f="${nome}" value="${v(valore)}"${nome.endsWith('price') ? ' placeholder="?"' : ''}></td>`;
   const data = (nome, valore) => `<td><input type="date" data-f="${nome}" value="${v(valore)}"></td>`;
   const spunta = (nome, on) => `<td class="t-check"><input type="checkbox" data-f="${nome}" ${on ? 'checked' : ''}></td>`;
+  // Si vende solo con un pacco: sono modificabili le sole vendite senza pacco, registrate in passato.
+  const venditaFissa = celle => it.sold && !it.package ? celle
+    : celle.replaceAll('<input ', `<input disabled title="${it.sold ? 'Si modifica dal pacco' : 'Si vende aggiungendo il pezzo a un pacco'}" `);
   const foto = it.photos[0]
     ? `<button type="button" class="t-thumb" title="Ingrandisci" data-full="${esc(it.photos[0].url)}"><img src="${esc(mini(it.photos[0].url))}" alt="${esc(it.name)}" loading="lazy"></button>`
     : '<span class="t-vuoto">🏺</span>';
@@ -1579,7 +1605,7 @@ function rigaTabella(it, condizioni) {
     ${numero('height_cm', it.height_cm)}${numero('width_cm', it.width_cm)}${numero('depth_cm', it.depth_cm)}${numero('weight_g', it.weight_g)}
     ${data('acquired_on', it.acquired_on)}${numero('acquisition_price', it.acquisition_price)}${testo('seller', it.seller)}
     ${numero('estimated_price', est?.price)}${data('estimated_on', est?.date)}
-    ${spunta('sold', it.sold)}${numero('sale_price', s.price)}${data('sale_date', s.date)}${testo('buyer', s.buyer)}
+    ${venditaFissa(spunta('sold', it.sold) + numero('sale_price', s.price) + data('sale_date', s.date) + testo('buyer', s.buyer))}
     <td class="t-nota"><a href="#/pezzo/${it.id}">${plur(it.notes.length, 'nota', 'note')}</a></td>
   </tr>`;
 }
@@ -1611,8 +1637,14 @@ async function salvaRiga(tr) {
   const btn = tr.querySelector('.t-salva');
   btn.disabled = true;
   try {
-    await api(`/api/items/${tr.dataset.id}`, { method: 'PUT', body: fd });
+    const salvato = await api(`/api/items/${tr.dataset.id}`, { method: 'PUT', body: fd });
     tr.classList.remove('dirty');
+    // Vendita annullata: da qui in poi il pezzo si vende solo con un pacco.
+    if (!salvato.sold) ['sold', 'sale_price', 'sale_date', 'buyer'].forEach(f => {
+      const el = tr.querySelector(`[data-f="${f}"]`);
+      if (el.type !== 'checkbox') el.value = '';
+      el.disabled = true;
+    });
     toast('Pezzo salvato');
     // I valori appena salvati entrano nei suggerimenti.
     api('/api/suggestions').then(sugg => { state.suggestions = sugg; }).catch(() => {});
@@ -1814,7 +1846,7 @@ async function moduloPacco(id) {
   const spedito = !!p?.shipped;
   paccoPezzi = (p?.items ?? []).map(i => ({ ...i, price: i.price ?? '' }));
   paccoDisponibili = disponibili.filter(it => !it.sold && (!it.package || it.package.id === p?.id));
-  // Da un pezzo (es. dettaglio "Prenota"): #/pacco/nuovo?pezzo=12
+  // Da un pezzo (dettaglio, "Aggiungi a un pacco"): #/pacco/nuovo?pezzo=12
   const daPezzo = Number(new URLSearchParams(location.hash.split('?')[1] || '').get('pezzo'));
   if (!p && daPezzo) {
     const it = paccoDisponibili.find(x => x.id === daPezzo);
@@ -1880,7 +1912,7 @@ async function moduloPacco(id) {
         </label>` : ''}
         <p class="hint">${spedito
           ? 'Il pacco è spedito: i pezzi sono venduti al prezzo indicato. Se qualcosa è arrivato danneggiato puoi rettificare i prezzi: la vendita del pezzo si aggiorna e la rettifica viene annotata nelle note.'
-          : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando confermi la spedizione. Con il pacco «In preparazione» i pezzi restano in collezione; quando è «Preparato» diventano prenotati e passano in archivio.'}</p>
+          : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando il pacco passa a «Spedito». Con il pacco «In preparazione» i pezzi restano in collezione; quando è «Preparato» diventano prenotati e passano in archivio.'}</p>
       </section>
 
       ${p ? `
@@ -1940,7 +1972,7 @@ async function moduloPacco(id) {
             <input name="checked_on" type="date" value="${v('checked_on')}">
           </label>` : ''}
         </div>
-        ${spedito ? '' : '<p class="hint">La data di spedizione viene registrata quando confermi la spedizione.</p>'}
+        ${spedito ? '' : '<p class="hint">La data di spedizione viene registrata quando porti lo stato del pacco su «Spedito».</p>'}
         <div id="tracking-box"></div>
       </section>
 
@@ -1957,13 +1989,21 @@ async function moduloPacco(id) {
         </label>
       </section>
 
+      ${p ? `
+      <section class="panel">
+        <h2>Scarica la nota in PDF</h2>
+        <div class="note-pdf">
+          <a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Foto e prezzi dei pezzi, sconto, spedizione, stato e pagamenti">
+            <span>Completa</span><small>Tutti i prezzi</small></a>
+          <a class="btn soft" id="scarica-nota-blocco" href="/api/packages/${p.id}/nota?blocco=1" download title="Senza i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale a blocco">
+            <span>A blocco</span><small>Solo il totale</small></a>
+        </div>
+      </section>` : ''}
+
       <div class="form-bar">
         ${p && !spedito ? '<button type="button" class="btn danger" id="elimina-pacco">Elimina</button>' : ''}
-        ${p ? `<a class="btn soft scarica-nota" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Scarica la nota del pacco in PDF: foto e prezzi dei pezzi, sconto, spedizione, stato e pagamenti">Scarica nota (PDF)</a>
-        <a class="btn soft scarica-nota" id="scarica-nota-blocco" href="/api/packages/${p.id}/nota?blocco=1" download title="Nota in PDF senza i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale a blocco">Nota a blocco (PDF)</a>` : ''}
         <span class="spacer"></span>
-        <button class="btn ${spedito ? 'primary' : 'soft'}" type="submit" id="salva-pacco">Salva</button>
-        ${spedito ? '' : '<button type="button" class="btn primary" id="spedisci">Conferma spedizione</button>'}
+        <button class="btn primary" type="submit" id="salva-pacco">Salva</button>
       </div>
     </form>`);
 
@@ -2076,7 +2116,6 @@ async function moduloPacco(id) {
       if (!id) location.hash = `#/pacco/${salvato.id}`; else moduloPacco(id);
     });
   };
-  $('#spedisci')?.addEventListener('click', spedisci);
   // Cambio di stato: prima si salvano le modifiche del modulo, poi si aggiorna lo stato.
   form.querySelectorAll('[data-stato]').forEach(b => b.addEventListener('click', () => {
     const nuovo = b.dataset.stato;
@@ -2322,6 +2361,55 @@ function sceltaDestinatario(destinatari, scelto) {
     ov.querySelector('.dest-nessuno').hidden = visibili > 0;
   });
   ov.querySelector('#cerca-dest').focus();
+}
+
+// Finestra per mettere un pezzo in un pacco non ancora spedito o in uno nuovo.
+function sceltaPacco(it, pacchi) {
+  const ov = document.createElement('div');
+  ov.className = 'sheet-overlay';
+  ov.innerHTML = `
+    <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Aggiungi a un pacco">
+      <div class="sheet-head">
+        <h2>Aggiungi a un pacco</h2>
+        <button type="button" class="x-btn" data-chiudi aria-label="Chiudi">×</button>
+      </div>
+      <a class="btn primary" href="#/pacco/nuovo?pezzo=${it.id}">+ Nuovo pacco</a>
+      <ul class="scelta-lista dest-lista">${pacchi.map(p => `
+        <li><button type="button" data-pacco="${p.id}">
+          <span class="dest-iniziale" aria-hidden="true">${p.id}</span>
+          <span class="cinfo">
+            <strong>${titoloPacco(p)}</strong>
+            <span class="muted small dest-riga">${esc(p.recipient_name) || 'Destinatario non indicato'}</span>
+          </span>
+          <span class="dest-meta muted small">${etichettaStato(p)}<br>${plur(p.items.length, 'pezzo', 'pezzi')} · ${euro(p.total)}</span>
+        </button></li>`).join('') || '<li class="muted" style="padding:12px">Nessun pacco da spedire: creane uno nuovo.</li>'}</ul>
+      <div class="sheet-foot">
+        <button type="button" class="btn ghost" data-chiudi>Annulla</button>
+      </div>
+    </div>`;
+  document.body.append(ov);
+  document.body.classList.add('no-scroll');
+  const chiudi = () => { ov.remove(); document.body.classList.remove('no-scroll'); window.removeEventListener('hashchange', chiudi); };
+  window.addEventListener('hashchange', chiudi);
+  ov.addEventListener('keydown', e => { if (e.key === 'Escape') chiudi(); });
+  ov.addEventListener('click', async e => {
+    if (e.target === ov || e.target.closest('[data-chiudi]')) { chiudi(); return; }
+    const b = e.target.closest('[data-pacco]');
+    if (!b) return;
+    const bottoni = ov.querySelectorAll('[data-pacco]');
+    bottoni.forEach(x => { x.disabled = true; });
+    try {
+      // Come dal modulo del pacco, la stima è il prezzo di partenza: si cambia nel pacco.
+      const p = await api(`/api/packages/${b.dataset.pacco}/items`, json('POST', { item_id: it.id, price: stimaDi(it) }));
+      toast('Pezzo aggiunto al pacco');
+      chiudi();
+      location.hash = `#/pacco/${p.id}`;
+    } catch (err) {
+      toast(err.message, 'errore');
+      bottoni.forEach(x => { x.disabled = false; });
+    }
+  });
+  ov.querySelector('a.btn').focus();
 }
 
 // Finestra per scegliere i pezzi da aggiungere: ricerca e selezione multipla.

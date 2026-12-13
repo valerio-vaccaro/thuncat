@@ -731,6 +731,25 @@ def _thumb(filename: str) -> Path | None:
 
 # ---------- salvataggio ----------
 
+def _sale_values(db: sqlite3.Connection, item_id: int | None, form) -> tuple:
+    """(sold, sale_price, sale_date, buyer) da salvare con il pezzo.
+
+    Un pezzo diventa venduto solo con la spedizione del suo pacco. Dal modulo si correggono (o si
+    annullano) solo le vendite senza pacco, registrate in passato o ripristinate da un backup.
+    """
+    row = _fetch_row(db, item_id) if item_id is not None else None
+    if row is None or not row["sold"]:
+        if _bool(form.get("sold")):
+            abort(400, description="Un pezzo non si segna venduto direttamente: aggiungilo a un pacco.")
+        return False, None, None, None
+    if db.execute("SELECT 1 FROM package_items WHERE item_id = ?", (item_id,)).fetchone():
+        return True, row["sale_price"], row["sale_date"], row["buyer"]  # la vendita si gestisce dal pacco
+    if not _bool(form.get("sold")):
+        return False, None, None, None
+    return (True, _money(form.get("sale_price")),
+            _date(form.get("sale_date")) or date.today().isoformat(), _text(form.get("buyer")))
+
+
 def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
     form = request.form
     name = _text(form.get("name"))
@@ -740,7 +759,7 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
     condition = _text(form.get("condition"))
     if condition and condition not in CONDITIONS:
         abort(400, description="Stato non valido.")
-    sold = _bool(form.get("sold"))
+    sold, *vendita = _sale_values(db, item_id, form)
     values = (
         name,
         _text(form.get("colour")),
@@ -749,9 +768,7 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
         _money(form.get("acquisition_price")),
         _text(form.get("seller")),
         int(sold),
-        _money(form.get("sale_price")) if sold else None,
-        (_date(form.get("sale_date")) or date.today().isoformat()) if sold else None,
-        _text(form.get("buyer")) if sold else None,
+        *vendita,
         condition,
         int(_bool(form.get("has_box"))),
         _text(form.get("location")),
@@ -1249,6 +1266,16 @@ def _rettifica_prezzi(db: sqlite3.Connection, pid: int, voci, motivo: str | None
         _add_package_note(db, pid, testo)
 
 
+def _check_packable(db: sqlite3.Connection, item_id: int) -> None:
+    """Il pezzo deve essere dell'utente, non venduto e non già in un pacco."""
+    item = _fetch_row(db, item_id)
+    if item["sold"]:
+        abort(400, description=f"«{item['name']}» è già venduto.")
+    altro = db.execute("SELECT package_id FROM package_items WHERE item_id = ?", (item_id,)).fetchone()
+    if altro:
+        abort(409, description=f"«{item['name']}» è già nel pacco n. {altro['package_id']}.")
+
+
 def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -1303,12 +1330,7 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
             item_id = None
         if item_id is None:
             abort(400, description="Pezzo non valido nel pacco.")
-        item = _fetch_row(db, item_id)
-        if item["sold"]:
-            abort(400, description=f"«{item['name']}» è già venduto.")
-        altro = db.execute("SELECT package_id FROM package_items WHERE item_id = ?", (item_id,)).fetchone()
-        if altro:
-            abort(409, description=f"«{item['name']}» è già nel pacco n. {altro['package_id']}.")
+        _check_packable(db, item_id)
         prezzo = _money(v.get("price"))
         originale = originali.get(item_id)
         db.execute("INSERT INTO package_items (package_id, item_id, price, original_price, position) VALUES (?, ?, ?, ?, ?)",
@@ -1360,6 +1382,28 @@ def delete_package(pid: int):
     db.execute("DELETE FROM packages WHERE id = ?", (pid,))  # i pezzi tornano disponibili
     db.commit()
     return "", 204
+
+
+@app.post("/api/packages/<int:pid>/items")
+@login_required
+def add_package_item(pid: int):
+    """Aggiunge un pezzo in fondo a un pacco non ancora spedito."""
+    db = get_db()
+    if _fetch_package(db, pid)["shipped_on"]:
+        abort(400, description="Il pacco è già spedito: non si possono aggiungere pezzi.")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400, description="Pezzo non valido.")
+    try:
+        item_id = int(data.get("item_id"))
+    except (TypeError, ValueError):
+        abort(400, description="Pezzo non valido.")
+    _check_packable(db, item_id)
+    db.execute("""INSERT INTO package_items (package_id, item_id, price, position)
+                  VALUES (?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM package_items WHERE package_id = ?))""",
+               (pid, item_id, _money(data.get("price")), pid))
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, pid))), 201
 
 
 @app.post("/api/packages/<int:pid>/ship")

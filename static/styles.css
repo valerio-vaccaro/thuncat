@@ -546,7 +546,6 @@ input[type="tel"], input[type="email"] {
 .form-bar .btn { white-space: nowrap; }
 @media (max-width: 480px) {
   .form-bar { flex-wrap: wrap; }
-  .form-bar #spedisci { flex: 1 1 100%; order: -1; }
   .form-bar .spacer { display: none; }
   .form-bar #elimina-pacco, .form-bar #salva-pacco { flex: 1; min-width: 0; }
 }
@@ -990,9 +989,10 @@ body.no-scroll { overflow: hidden; }
   .pag-lista .pag-nota:empty { display: none; }
 }
 .pacco-lista li.spedito { grid-template-columns: auto 1fr auto; }
-@media (max-width: 480px) {
-  .form-bar .scarica-nota { flex: 1; min-width: 0; text-align: center; }
-}
+/* note in PDF: due pulsanti affiancati, con il testo su due righe brevi */
+.note-pdf { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.note-pdf .btn { flex-direction: column; gap: 2px; padding: 10px 8px; min-width: 0; }
+.note-pdf small { font-weight: 500; font-size: .78rem; opacity: .8; }
 
 /* ---------- etichette dei pezzi ---------- */
 .tag {
