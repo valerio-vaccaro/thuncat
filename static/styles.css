@@ -1061,3 +1061,22 @@ body.no-scroll { overflow: hidden; }
 }
 .dest-riga { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dest-meta { flex: none; text-align: right; line-height: 1.35; }
+
+/* ---------- debiti e pagamenti per destinatario ---------- */
+.deb-sezione { display: grid; gap: 14px; margin-bottom: 30px; }
+.deb-sezione > * { margin: 0; min-width: 0; }
+.deb-testa { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.deb-testa h3 { margin: 0; }
+.deb-importi { display: flex; flex-wrap: wrap; gap: 6px 26px; margin: 8px 0; }
+.deb-importi dt { color: var(--muted); font-size: .78rem; }
+.deb-importi dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.deb-lista, .deb-pagamenti { list-style: none; margin: 0; padding: 0; }
+.deb-pacco { padding: 12px 0; border-top: 1px solid var(--line); }
+.deb-pacco:last-child { padding-bottom: 0; }
+.deb-lista { margin-top: 10px; }
+.deb-pacco p { margin: 0; }
+.deb-pagamenti { display: grid; gap: 6px; }
+.deb-pagamenti li {
+  display: grid; grid-template-columns: auto auto 1fr auto; align-items: center; gap: 10px;
+  padding: 6px 12px; border-radius: 10px; background: var(--surface-2); font-variant-numeric: tabular-nums;
+}

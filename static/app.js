@@ -146,13 +146,14 @@ async function route() {
   // Le viste elenco (schede, tabella, riepilogo) sono la destinazione di "Indietro".
   if (!a || a === 'pezzi' || a === 'tabella' || a === 'riepilogo') state.ultimaLista = location.hash || '#/pezzi/collezione';
 
-  const navKey = (a === 'pacchi' || a === 'pacco') ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
+  const navKey = (a === 'pacchi' || a === 'pacco' || a === 'pagamenti') ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
   document.querySelectorAll('.nav a').forEach(el => el.classList.toggle('on', el.dataset.r === navKey));
 
   try {
     if (!a || a === 'pezzi') return await lista(b === 'archivio' ? 'archive' : 'collection');
     if (a === 'riepilogo') return await riepilogo();
     if (a === 'pacchi') return await listaPacchi();
+    if (a === 'pagamenti') return await pagamentiPerDestinatario();
     if (a === 'pacco' && b) return await moduloPacco(b.startsWith('nuovo') ? null : b);
     if (a === 'tabella') return await tabella(b === 'archivio' ? 'archive' : 'collection');
     if (a === 'pezzo' && b) return await dettaglio(b);
@@ -1764,7 +1765,7 @@ async function listaPacchi() {
         <p class="eyebrow">Pacchi</p>
         <h1>Prenotazioni</h1>
       </div>
-      <div class="head-side"><a class="btn primary small" href="#/pacco/nuovo">+ Nuovo pacco</a></div>
+      <div class="head-side"><a class="btn soft small" href="#/pagamenti">Debiti e pagamenti</a><a class="btn primary small" href="#/pacco/nuovo">+ Nuovo pacco</a></div>
     </header>
     <div class="search">${ICON.search}<input type="search" id="pacchi-cerca" placeholder="Cerca per nome, destinatario, tracking, locker, pezzo…" autocomplete="off" value="${esc(f.q)}"></div>
     <div class="chips-wrap pacchi-stati" role="group" aria-label="Filtra per stato" id="pacchi-stati"></div>
@@ -1834,6 +1835,79 @@ async function listaPacchi() {
     Object.assign(f, { ...FILTRI_PACCHI_VUOTI, stati: [], ordine: f.ordine });
     listaPacchi();
   });
+}
+
+/* ---------- debiti e pagamenti, per destinatario e pacco ---------- */
+// Il pagato in più su un pacco non riduce il debito degli altri: i due importi restano separati.
+const totaliPagamenti = pacchi => ({
+  totale: somma(pacchi, p => p.total),
+  pagato: somma(pacchi, p => p.paid),
+  debito: somma(pacchi, p => Math.max(0, p.remaining)),
+  inPiu: somma(pacchi, p => Math.max(0, -p.remaining)),
+});
+
+async function pagamentiPerDestinatario() {
+  const pacchi = await api('/api/packages');
+
+  const importi = t => `
+    <dl class="deb-importi">
+      <div><dt>Totale</dt><dd>${euro(t.totale)}</dd></div>
+      <div><dt>Pagato</dt><dd>${euro(t.pagato)}</dd></div>
+      <div><dt>Debito</dt><dd class="${t.debito ? 'da-pagare' : 'saldato'}">${euro(t.debito)}</dd></div>
+      ${t.inPiu ? `<div><dt>Pagato in più</dt><dd>${euro(t.inPiu)}</dd></div>` : ''}
+    </dl>`;
+  const rigaPacco = p => `
+    <li class="deb-pacco">
+      <div class="deb-testa">
+        <a href="#/pacco/${p.id}"><strong>${titoloPacco(p)}</strong>${p.name ? ` <span class="muted small">n. ${p.id}</span>` : ''}</a>
+        <span class="badge st-${p.status}">${etichettaStato(p)}</span>
+      </div>
+      ${importi(totaliPagamenti([p]))}
+      ${p.payments.length ? `<ul class="deb-pagamenti">${p.payments.map(x => `
+        <li>
+          <span class="muted small">${dataIt(x.date)}</span>
+          <span class="pill ${x.kind === 'saldo' ? 'box' : ''}">${x.kind === 'saldo' ? 'Saldo' : 'Acconto'}</span>
+          <span class="pag-nota">${esc(x.note)}</span>
+          <strong>${euro(x.amount)}</strong>
+        </li>`).join('')}</ul>` : '<p class="muted small">Nessun pagamento registrato.</p>'}
+    </li>`;
+
+  const sezione = (titolo, elenco, vuoto) => {
+    // Stesso destinatario anche con maiuscole o accenti diversi, come nei filtri dei pacchi.
+    const gruppi = new Map();
+    for (const p of elenco) {
+      const k = normalizza(p.recipient_name).trim();
+      if (!gruppi.has(k)) gruppi.set(k, { nome: (p.recipient_name || '').trim(), pacchi: [] });
+      gruppi.get(k).pacchi.push(p);
+    }
+    const righe = [...gruppi.values()].map(g => ({ ...g, t: totaliPagamenti(g.pacchi) }))
+      .sort((a, b) => b.t.debito - a.t.debito || a.nome.localeCompare(b.nome, 'it'));
+    return `
+      <section class="deb-sezione">
+        <h2 class="sez-titolo">${titolo} <span class="muted small">${plur(elenco.length, 'pacco', 'pacchi')}</span></h2>
+        ${elenco.length ? `${importi(totaliPagamenti(elenco))}
+        ${righe.map(g => `
+          <section class="panel">
+            <div class="deb-testa">
+              <h3>${esc(g.nome) || 'Destinatario non indicato'}</h3>
+              <span class="muted small">${plur(g.pacchi.length, 'pacco', 'pacchi')}</span>
+            </div>
+            ${g.pacchi.length > 1 ? importi(g.t) : ''}
+            <ul class="deb-lista">${g.pacchi.sort(ORDINI_PACCHI.recenti.fn).map(rigaPacco).join('')}</ul>
+          </section>`).join('')}` : `<div class="empty small-empty">${vuoto}</div>`}
+      </section>`;
+  };
+
+  render(`
+    <header class="page-head">
+      <div>
+        <p class="eyebrow">Pacchi</p>
+        <h1>Debiti e pagamenti</h1>
+      </div>
+      <div class="head-side"><a class="btn soft small" href="#/pacchi">Tutti i pacchi</a></div>
+    </header>
+    ${sezione('Pacchi spediti', pacchi.filter(p => p.shipped), 'Nessun pacco spedito.')}
+    ${sezione('Pacchi non spediti', pacchi.filter(p => !p.shipped), 'Nessun pacco da spedire.')}`);
 }
 
 let paccoPezzi = [];      // pezzi nel pacco in modifica: {id, name, ..., price}
