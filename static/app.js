@@ -2117,11 +2117,52 @@ async function moduloPacco(id) {
     aggiornaTotalePacco();
   });
   $('#pacco-pezzi').addEventListener('click', e => {
+    const sposta = e.target.closest('[data-sposta-pezzo]');
+    if (sposta) {
+      const verso = Number(sposta.dataset.verso), a = Number(sposta.dataset.spostaPezzo) + verso;
+      spostaPezzoPacco(a - verso, a, spedito);
+      // Il fuoco segue il pezzo spostato; in cima o in fondo passa alla freccia opposta.
+      const frecce = [...e.currentTarget.querySelectorAll(`[data-sposta-pezzo="${a}"]`)];
+      (frecce.find(x => !x.disabled && Number(x.dataset.verso) === verso) ?? frecce.find(x => !x.disabled))?.focus();
+      return;
+    }
     const b = e.target.closest('[data-togli-pezzo]');
     if (!b) return;
     paccoPezzi.splice(Number(b.dataset.togliPezzo), 1);
     renderPezziPacco(spedito);
   });
+  // Trascinamento (computer) dalla maniglia: così nei campi del prezzo si può ancora selezionare il testo.
+  const elenco = $('#pacco-pezzi');
+  let pezzoTrascinato = null;
+  const fineTrascinamento = () => {
+    pezzoTrascinato = null;
+    elenco.querySelectorAll('.dragging, .drop-target').forEach(x => x.classList.remove('dragging', 'drop-target'));
+  };
+  elenco.addEventListener('dragstart', e => {
+    const maniglia = e.target.closest?.('.maniglia');
+    if (!maniglia) return;
+    const li = maniglia.closest('li');
+    pezzoTrascinato = Number(li.dataset.pos);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(pezzoTrascinato));
+    e.dataTransfer.setDragImage(li, 10, 10);
+    li.classList.add('dragging');
+  });
+  elenco.addEventListener('dragover', e => {
+    if (pezzoTrascinato === null) return;
+    e.preventDefault();
+    const li = e.target.closest('li[data-pos]');
+    elenco.querySelectorAll('.drop-target').forEach(x => x !== li && x.classList.remove('drop-target'));
+    if (li && Number(li.dataset.pos) !== pezzoTrascinato) li.classList.add('drop-target');
+  });
+  elenco.addEventListener('drop', e => {
+    if (pezzoTrascinato === null) return;
+    e.preventDefault();
+    const li = e.target.closest('li[data-pos]'), da = pezzoTrascinato;
+    fineTrascinamento();
+    if (li) spostaPezzoPacco(da, Number(li.dataset.pos), spedito);
+  });
+  elenco.addEventListener('dragend', fineTrascinamento);
   $('#aggiungi-pezzi')?.addEventListener('click', () => sceltaPezzi(() => renderPezziPacco(spedito)));
   for (const f of ['discount', 'shipping_cost']) form.elements[f].addEventListener('input', aggiornaTotalePacco);
   aggiornaTotalePacco();
@@ -2365,14 +2406,28 @@ function aggiornaTotalePacco() {
   if (fin && form) fin.textContent = euro(Math.round((tot - num(form.elements.discount?.value) + num(form.elements.shipping_cost?.value)) * 100) / 100);
 }
 
+// Cambia l'ordine nel modulo: si salva con il pacco.
+function spostaPezzoPacco(da, a, spedito) {
+  if (da === a || a < 0 || a >= paccoPezzi.length) return;
+  const [pezzo] = paccoPezzi.splice(da, 1);
+  paccoPezzi.splice(a, 0, pezzo);
+  renderPezziPacco(spedito);
+}
+
 function renderPezziPacco(spedito) {
   const box = $('#pacco-pezzi');
   if (!paccoPezzi.length) {
     box.innerHTML = '<p class="muted">Nessun pezzo. Usa «Aggiungi pezzi» per sceglierli dalla collezione.</p>';
     return;
   }
-  box.innerHTML = `<ul class="pacco-lista">${paccoPezzi.map((i, n) => `
-    <li${spedito ? ' class="spedito"' : ''}>
+  const piu = paccoPezzi.length > 1;
+  box.innerHTML = `<ul class="pacco-lista${piu ? ' ordinabile' : ''}">${paccoPezzi.map((i, n) => `
+    <li data-pos="${n}"${spedito ? ' class="spedito"' : ''}>
+      ${piu ? `<span class="sposta-pezzo">
+        <button type="button" data-sposta-pezzo="${n}" data-verso="-1" aria-label="Sposta ${esc(i.name)} su" ${n === 0 ? 'disabled' : ''}>↑</button>
+        <span class="maniglia" draggable="true" title="Trascina per riordinare" aria-hidden="true">⠿</span>
+        <button type="button" data-sposta-pezzo="${n}" data-verso="1" aria-label="Sposta ${esc(i.name)} giù" ${n === paccoPezzi.length - 1 ? 'disabled' : ''}>↓</button>
+      </span>` : ''}
       <a class="thumb-sm" href="#/pezzo/${i.id}">${i.photo ? `<img src="${esc(mini(i.photo))}" alt="" loading="lazy">` : '🏺'}</a>
       <span class="cinfo">
         <strong>${esc(i.name)}</strong>
@@ -2383,7 +2438,8 @@ function renderPezziPacco(spedito) {
         <input type="number" inputmode="decimal" step="any" min="0" placeholder="Prezzo" data-prezzo="${n}" value="${esc(i.price)}">€</label>
       ${spedito ? '' : `<button type="button" class="x-btn" data-togli-pezzo="${n}" aria-label="Togli ${esc(i.name)} dal pacco">×</button>`}
     </li>`).join('')}</ul>
-    <div class="pacco-totale"><span>Totale pezzi</span><strong id="pacco-totale"></strong></div>`;
+    <div class="pacco-totale"><span>Totale pezzi</span><strong id="pacco-totale"></strong></div>
+    ${piu ? '<p class="hint">Le frecce (o il trascinamento) cambiano l\'ordine dei pezzi, anche nella nota in PDF. Si salva con il pacco.</p>' : ''}`;
   aggiornaTotalePacco();
 }
 

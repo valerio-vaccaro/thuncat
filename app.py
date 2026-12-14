@@ -1275,6 +1275,16 @@ def _rettifica_prezzi(db: sqlite3.Connection, pid: int, voci, motivo: str | None
         _add_package_note(db, pid, testo)
 
 
+def _riordina_pezzi(db: sqlite3.Connection, pid: int, voci) -> None:
+    """Pacco già spedito: cambia solo l'ordine dei pezzi, senza aggiungerne o toglierne."""
+    if not isinstance(voci, list):
+        return
+    for pos, v in enumerate(voci):
+        if isinstance(v, dict) and isinstance(v.get("item_id"), int):
+            db.execute("UPDATE package_items SET position = ? WHERE package_id = ? AND item_id = ?",
+                       (pos, pid, v["item_id"]))
+
+
 def _check_packable(db: sqlite3.Connection, item_id: int) -> None:
     """Il pezzo deve essere dell'utente, non venduto e non già in un pacco."""
     item = _fetch_row(db, item_id)
@@ -1310,7 +1320,7 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
 
     if shipped:
         # Pacco già spedito: i pezzi sono definitivi; si aggiornano date, acquirente delle vendite
-        # ed eventuali rettifiche di prezzo.
+        # eventuali rettifiche di prezzo e l'ordine dei pezzi.
         shipped_on = _date(data.get("shipped_on")) or row["shipped_on"]
         stato = PACKAGE_STATUSES.index(row["status"])
         received_on = (_date(data.get("received_on")) or row["received_on"]) if stato >= 3 else None
@@ -1322,6 +1332,7 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
                    (shipped_on, values["recipient_name"], pid))
         motivo = _text(data.get("adjust_reason"))
         _rettifica_prezzi(db, pid, data.get("items"), motivo[:500] if motivo else None)
+        _riordina_pezzi(db, pid, data.get("items"))
         return pid
 
     voci = data.get("items")
