@@ -578,7 +578,7 @@ async function dettaglio(id) {
           </span>
           <span class="pills-col">
             <span class="pill ${c.same_colour ? 'box' : ''}">${c.same_colour ? 'Stesso colore' : 'Colore diverso'}</span>
-            <span class="pill ${c.sold ? 'sold-pill' : ''}">${c.sold ? 'Venduto' : 'In collezione'}</span>
+            <span class="pill ${c.sold ? 'sold-pill' : ''}">${c.sold ? 'Venduto' : c.reserved ? 'Prenotato' : 'In collezione'}</span>
           </span>
         </a></li>`).join('')}</ul>
     </section>` : '';
@@ -641,13 +641,8 @@ async function dettaglio(id) {
       ${it.reserved ? `
       <section class="panel panel-reserved">
         <h2>Prenotato</h2>
-        <p>È nel <a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>, preparato e non ancora spedito${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
+        <p>È nel <a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>, ${it.package.status === 'preparato' ? 'preparato e non ancora spedito' : 'in preparazione'}${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
         <p class="hint">Per questo è in archivio. Diventa venduto quando il pacco passa a «Spedito».</p>
-      </section>` : !it.sold && it.package ? `
-      <section class="panel">
-        <h2>In un pacco</h2>
-        <p>È nel <a href="#/pacco/${it.package.id}"><strong>${nomePaccoPezzo(it.package)}</strong></a>, in preparazione${it.package.price != null ? `, con prezzo di tentata vendita ${euro(it.package.price)}` : ''}.</p>
-        <p class="hint">Resta in collezione finché il pacco non è «Preparato»: da lì diventa prenotato e passa in archivio.</p>
       </section>` : it.sold && it.package ? `
       <p class="hint">Venduto con il <a href="#/pacco/${it.package.id}">pacco n. ${it.package.id}</a>.</p>` : ''}
       <section class="panel">
@@ -1664,8 +1659,7 @@ async function salvaRiga(tr) {
 }
 
 /* ---------- prenotazioni: pacchi con più pezzi ---------- */
-// Pacco «In preparazione»: i pezzi restano in collezione, legati al pacco. «Preparato»: i pezzi sono
-// prenotati e passano in archivio. Solo la conferma di spedizione li segna come venduti.
+// Pacco «In preparazione» o «Preparato»: i pezzi sono prenotati e stanno in archivio. Solo la conferma di spedizione li segna come venduti.
 const misurePacco = p => {
   const dim = [p.height_cm, p.width_cm, p.depth_cm];
   const parti = [];
@@ -1921,7 +1915,7 @@ async function moduloPacco(id) {
         </label>` : ''}
         <p class="hint">${spedito
           ? 'Il pacco è spedito: i pezzi sono venduti al prezzo indicato. Se qualcosa è arrivato danneggiato puoi rettificare i prezzi: la vendita del pezzo si aggiorna e la rettifica viene annotata nelle note.'
-          : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando il pacco passa a «Spedito». Con il pacco «In preparazione» i pezzi restano in collezione; quando è «Preparato» diventano prenotati e passano in archivio.'}</p>
+          : 'Il prezzo di tentata vendita diventa il prezzo di vendita solo quando il pacco passa a «Spedito». Fino ad allora i pezzi nel pacco sono prenotati e stanno in archivio.'}</p>
       </section>
 
       ${p ? `
@@ -2131,7 +2125,7 @@ async function moduloPacco(id) {
     if (nuovo === 'spedito' && !spedito) { spedisci(); return; }
     if (spedito && (nuovo === 'preparazione' || nuovo === 'preparato')
         && !confirm('Riportare il pacco in preparazione?\n\nLa spedizione viene annullata: i pezzi non sono più venduti '
-          + 'e restano nel pacco con i suoi prezzi (prenotati e in archivio se «Preparato», in collezione se «In preparazione»). '
+          + 'e restano nel pacco con i suoi prezzi (prenotati e in archivio). '
           + 'Pagamenti e note restano.')) return;
     // Seconda conferma: l'annullamento cambia le vendite già registrate.
     if (spedito && (nuovo === 'preparazione' || nuovo === 'preparato')

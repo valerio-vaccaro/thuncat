@@ -631,7 +631,8 @@ def _drop_unused_tags(db: sqlite3.Connection) -> None:
 
 
 def _is_reserved(pacco) -> bool:
-    return pacco is not None and pacco["shipped_on"] is None and pacco["status"] == "preparato"
+    """Prenotato: è in un pacco non ancora spedito («In preparazione» o «Preparato»)."""
+    return pacco is not None and pacco["shipped_on"] is None
 
 
 def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -669,8 +670,7 @@ def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
         "weight_g": row["weight_g"],
         "notes": notes,
         "tags": _item_tags(db, iid),
-        # Prenotato: è in un pacco «Preparato» non ancora spedito (e da lì sta in archivio).
-        # In un pacco «In preparazione» il pezzo resta in collezione, ma è già legato a quel pacco.
+        # Prenotato: è in un pacco non ancora spedito, e quindi sta in archivio.
         "reserved": _is_reserved(pacco),
         "package": {"id": pacco["id"], "name": pacco["name"], "status": pacco["status"],
                     "shipped": pacco["shipped_on"] is not None, "price": pacco["price"]} if pacco else None,
@@ -921,6 +921,9 @@ def _copies(db: sqlite3.Connection, row: sqlite3.Row) -> list[dict]:
             "colour": other["colour"],
             "collection": other["collection"],
             "sold": bool(other["sold"]),
+            "reserved": not other["sold"] and db.execute(
+                """SELECT 1 FROM package_items pi JOIN packages p ON p.id = pi.package_id
+                   WHERE pi.item_id = ? AND p.shipped_on IS NULL""", (other["id"],)).fetchone() is not None,
             "same_colour": (other["colour"] or "").casefold() == (row["colour"] or "").casefold(),
             "estimate": est["price"] if est else None,
             "photo": f"/uploads/{photo['filename']}" if photo else None,
@@ -939,10 +942,10 @@ def list_items():
     db = get_db()
     all_rows = _user_items(db)
     counts = Counter(r["name"].casefold() for r in all_rows)  # pezzi per articolo
-    # Pezzi prenotati (pacco «Preparato» non spedito): vanno in archivio insieme ai venduti.
+    # Pezzi prenotati (in un pacco non ancora spedito): vanno in archivio insieme ai venduti.
     prenotati = {r["item_id"] for r in db.execute(
         """SELECT pi.item_id FROM package_items pi JOIN packages p ON p.id = pi.package_id
-           WHERE p.user_id = ? AND p.shipped_on IS NULL AND p.status = 'preparato'""", (g.user["id"],))}
+           WHERE p.user_id = ? AND p.shipped_on IS NULL""", (g.user["id"],))}
     etichette: dict[int, list[str]] = {}
     for r in db.execute("""SELECT it.item_id, t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id
                            WHERE t.user_id = ?""", (g.user["id"],)):
@@ -1162,8 +1165,8 @@ def summary():
 PACKAGE_SUGGEST = ("carrier", "recipient_name", "address", "locker", "phone", "email")
 PACKAGE_TEXT = ("name", "carrier", "tracking", "recipient_name", "address", "locker", "phone", "email", "notes")
 PACKAGE_NUM = (("height_cm", "Altezza"), ("width_cm", "Larghezza"), ("depth_cm", "Profondità"), ("weight_g", "Peso"))
-# Stati del pacco, in ordine. In «preparazione» i pezzi restano in collezione (legati al pacco), in «preparato»
-# sono prenotati e in archivio, da «spedito» in poi sono venduti (sempre in archivio).
+# Stati del pacco, in ordine. In «preparazione» e in «preparato» i pezzi sono
+# prenotati e in archivio, da «spedito» in poi sono venduti (sempre in archivio).
 PACKAGE_MONEY = ("discount", "shipping_cost")  # sconto assoluto e spese di spedizione forfettarie
 PACKAGE_STATUSES = ("preparazione", "preparato", "spedito", "ricevuto", "controllato")
 STATUS_LABELS = {"preparazione": "In preparazione", "preparato": "Preparato", "spedito": "Spedito",
@@ -1438,7 +1441,7 @@ def package_status(pid: int):
     """Cambia lo stato. La spedizione si conferma con /ship.
 
     Un pacco spedito può tornare in preparazione: la spedizione viene annullata e i pezzi tornano
-    nel pacco, non più venduti (prenotati se lo stato è «preparato»). Pagamenti e note restano.
+    nel pacco, non più venduti ma prenotati. Pagamenti e note restano.
     """
     db = get_db()
     row = _fetch_package(db, pid)
