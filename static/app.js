@@ -1745,7 +1745,7 @@ const residuoTesto = p => p.remaining > 0 ? `da pagare ${euro(p.remaining)}`
   : p.remaining < 0 ? `pagato in più ${euro(-p.remaining)}` : p.total > 0 ? 'saldato' : '';
 
 // Filtri della lista dei pacchi: restano impostati tornando alla lista.
-const filtriPacchi = { q: '', stati: [], carrier: '', destinatario: '', pagamento: '', min: '', max: '', ordine: 'recenti' };
+const filtriPacchi = { q: '', stati: [], carrier: '', destinatario: '', pagamento: '', min: '', max: '', ordine: '' }; // ordine vuoto: si sceglie al primo accesso
 const FILTRI_PACCHI_VUOTI = { ...filtriPacchi };
 const normalizza = x => String(x ?? '').toLocaleLowerCase('it').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
@@ -1770,6 +1770,7 @@ function passaPacco(p, f = filtriPacchi) {
 }
 
 const ORDINI_PACCHI = {
+  manuale: { label: 'Manuale', fn: () => 0 },  // l'ordine in cui arrivano dal server
   recenti: { label: 'Più recenti', fn: (a, b) => (b.created_on || '').localeCompare(a.created_on || '') || b.id - a.id },
   vecchi: { label: 'Più vecchi', fn: (a, b) => (a.created_on || '').localeCompare(b.created_on || '') || a.id - b.id },
   'valore-desc': { label: 'Valore più alto', fn: (a, b) => b.total - a.total },
@@ -1778,17 +1779,19 @@ const ORDINI_PACCHI = {
   nome: { label: 'Nome / destinatario', fn: (a, b) => (a.name || a.recipient_name || '').localeCompare(b.name || b.recipient_name || '', 'it') },
 };
 
+let salvaOrdinePacchi = Promise.resolve();
 async function listaPacchi() {
+  await salvaOrdinePacchi;  // uno spostamento appena fatto deve risultare nell'elenco
   const pacchi = await api('/api/packages');
   const card = p => `
-    <a class="pacco-card ${p.shipped ? 'is-shipped' : ''}" href="#/pacco/${p.id}">
+    <a class="pacco-card ${p.shipped ? 'is-shipped' : ''}" draggable="false" href="#/pacco/${p.id}">
       <div class="pacco-top">
         <strong>${titoloPacco(p)}${p.name ? ` <span class="muted small">n. ${p.id}</span>` : ''}</strong>
         <span class="badge st-${p.status}">${etichettaStato(p)}</span>
       </div>
       <div class="pacco-dest">${esc(p.recipient_name) || '<span class="muted">Destinatario non indicato</span>'}${p.locker ? ` · <span class="muted">locker ${esc(p.locker)}</span>` : ''}</div>
       <div class="pacco-thumbs">${p.items.slice(0, 6).map(i =>
-        `<span class="thumb-sm" title="${esc(i.name)}">${i.photo ? `<img src="${esc(mini(i.photo))}" alt="" loading="lazy">` : '🏺'}</span>`).join('')}
+        `<span class="thumb-sm" title="${esc(i.name)}">${i.photo ? `<img src="${esc(mini(i.photo))}" alt="" loading="lazy" draggable="false">` : '🏺'}</span>`).join('')}
         ${p.items.length > 6 ? `<span class="thumb-sm more">+${p.items.length - 6}</span>` : ''}</div>
       <div class="pacco-foot">
         <span>${plur(p.items.length, 'pezzo', 'pezzi')} · <span class="price">${euro(p.total)}</span>${residuoTesto(p) ? ` · <span class="${p.remaining > 0 ? 'da-pagare' : 'muted'}">${residuoTesto(p)}</span>` : ''}</span>
@@ -1812,6 +1815,8 @@ async function listaPacchi() {
     destinatari.set(k, d);
   }
   const f = filtriPacchi;
+  // Chi ha ordinato i pacchi a mano ritrova quell'ordine.
+  f.ordine ||= pacchi.some(p => p.position != null) ? 'manuale' : 'recenti';
   if (f.carrier && !vettori.has(f.carrier)) f.carrier = '';
   if (f.destinatario && !destinatari.has(f.destinatario)) f.destinatario = '';
   const opt = (val, label, sel) => `<option value="${esc(val)}"${sel ? ' selected' : ''}>${esc(label)}</option>`;
@@ -1857,6 +1862,16 @@ async function listaPacchi() {
       }).join('');
     const visibili = pacchi.filter(p => passaPacco(p)).sort(ORDINI_PACCHI[f.ordine]?.fn ?? ORDINI_PACCHI.recenti.fn);
     const aperti = visibili.filter(p => !p.shipped), spediti = visibili.filter(p => p.shipped);
+    const manuale = f.ordine === 'manuale';
+    // Con l'ordine manuale ogni scheda ha le frecce e si trascina, dentro la sua sezione.
+    const schede = arr => `<div class="pacchi-grid">${arr.map((p, i) => (!manuale || arr.length < 2 ? card(p) : `
+      <div class="pacco-ordinabile" data-pacco-id="${p.id}" draggable="true">${card(p)}
+        <div class="sposta-pezzo sposta-pacco">
+          <button type="button" data-verso="-1" aria-label="Sposta ${titoloPacco(p)} prima" ${i === 0 ? 'disabled' : ''}>‹</button>
+          <span class="maniglia" title="Trascina per riordinare" aria-hidden="true">⠿</span>
+          <button type="button" data-verso="1" aria-label="Sposta ${titoloPacco(p)} dopo" ${i === arr.length - 1 ? 'disabled' : ''}>›</button>
+        </div>
+      </div>`)).join('')}</div>`;
     const filtrato = JSON.stringify({ ...f, ordine: '' }) !== JSON.stringify({ ...FILTRI_PACCHI_VUOTI, ordine: '' });
     const valore = arr => arr.reduce((t, p) => t + p.total, 0);
     const daPagare = visibili.reduce((t, p) => t + Math.max(0, p.remaining), 0);
@@ -1864,13 +1879,68 @@ async function listaPacchi() {
       ${filtrato ? `<p class="pacchi-sommario muted small">${plur(visibili.length, 'pacco', 'pacchi')} su ${pacchi.length} · valore ${euro(valore(visibili))}${daPagare ? ` · da pagare ${euro(daPagare)}` : ''}
         <button type="button" class="filtro-azzera" id="pacchi-azzera">Azzera filtri</button></p>` : ''}
       <h2 class="sez-titolo">Da spedire <span class="muted small">${aperti.length}</span></h2>
-      ${aperti.length ? `<div class="pacchi-grid">${aperti.map(card).join('')}</div>`
+      ${aperti.length ? schede(aperti)
         : `<div class="empty small-empty">${filtrato ? 'Nessun pacco da spedire corrisponde ai filtri.' : 'Nessun pacco in preparazione. Crea un pacco per prenotare uno o più pezzi.'}</div>`}
       <h2 class="sez-titolo" style="margin-top:22px">Spediti <span class="muted small">${spediti.length}</span></h2>
-      ${spediti.length ? `<div class="pacchi-grid">${spediti.map(card).join('')}</div>`
+      ${spediti.length ? schede(spediti)
         : `<div class="empty small-empty">${filtrato ? 'Nessun pacco spedito corrisponde ai filtri.' : 'Nessun pacco spedito.'}</div>`}`;
   };
   aggiorna();
+
+  // Ordine manuale: il pacco prende il posto di un altro visibile; quelli nascosti dai filtri mantengono il loro.
+  const risultati = $('#pacchi-risultati');
+  const spostaPacco = (id, posto) => {
+    const da = pacchi.findIndex(p => p.id === id), a = pacchi.findIndex(p => p.id === posto);
+    if (da < 0 || a < 0 || da === a || pacchi[da].shipped !== pacchi[a].shipped) return;
+    pacchi.splice(a, 0, ...pacchi.splice(da, 1));
+    aggiorna();
+    const ids = pacchi.map(p => p.id);
+    // Un salvataggio alla volta: l'ultimo spostamento deve arrivare per ultimo.
+    salvaOrdinePacchi = salvaOrdinePacchi.then(() => api('/api/packages/order', json('PUT', { ids })))
+      .catch(err => toast(`Ordine non salvato: ${err.message}`, 'errore'));
+  };
+  risultati.addEventListener('click', e => {
+    const b = e.target.closest('.sposta-pacco [data-verso]');
+    if (!b) return;
+    const el = b.closest('[data-pacco-id]'), verso = Number(b.dataset.verso), id = Number(el.dataset.paccoId);
+    const vicino = verso < 0 ? el.previousElementSibling : el.nextElementSibling;
+    if (!vicino) return;
+    spostaPacco(id, Number(vicino.dataset.paccoId));
+    // Il fuoco segue il pacco spostato; al bordo passa alla freccia opposta.
+    const frecce = [...risultati.querySelectorAll(`[data-pacco-id="${id}"] [data-verso]:not(:disabled)`)];
+    (frecce.find(x => Number(x.dataset.verso) === verso) ?? frecce[0])?.focus();
+  });
+  let paccoTrascinato = null;
+  const fineTrascinamento = () => {
+    paccoTrascinato = null;
+    risultati.querySelectorAll('.dragging, .drop-target').forEach(x => x.classList.remove('dragging', 'drop-target'));
+  };
+  // Si può lasciare solo su un altro pacco della stessa sezione.
+  const bersaglio = e => {
+    const el = e.target.closest?.('[data-pacco-id]');
+    return paccoTrascinato && el && el !== paccoTrascinato && el.parentElement === paccoTrascinato.parentElement ? el : null;
+  };
+  risultati.addEventListener('dragstart', e => {
+    const el = e.target.closest?.('[data-pacco-id]');
+    if (!el) return;
+    paccoTrascinato = el;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', el.dataset.paccoId);
+    el.classList.add('dragging');
+  });
+  risultati.addEventListener('dragover', e => {
+    const el = bersaglio(e);
+    risultati.querySelectorAll('.drop-target').forEach(x => x !== el && x.classList.remove('drop-target'));
+    if (el) { e.preventDefault(); el.classList.add('drop-target'); }
+  });
+  risultati.addEventListener('drop', e => {
+    const el = bersaglio(e), da = paccoTrascinato;
+    if (!da) return;
+    e.preventDefault();
+    fineTrascinamento();
+    if (el) spostaPacco(Number(da.dataset.paccoId), Number(el.dataset.paccoId));
+  });
+  risultati.addEventListener('dragend', fineTrascinamento);
 
   $('#pacchi-cerca').addEventListener('input', e => { f.q = e.target.value; aggiorna(); });
   $('#pacchi-vettore').addEventListener('change', e => { f.carrier = e.target.value; aggiorna(); });
@@ -1925,6 +1995,7 @@ const COLONNE_PACCHI = [
 ];
 
 async function tabellaPacchi() {
+  await salvaOrdinePacchi;
   const [pacchi, sugg] = await Promise.all([api('/api/packages'), api('/api/suggestions')]);
   state.suggestions = sugg;
   mostraTabella({

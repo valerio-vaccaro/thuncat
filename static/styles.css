@@ -1125,3 +1125,10 @@ body.no-scroll { overflow: hidden; }
 .riep-tabs::-webkit-scrollbar { display: none; }
 .riep-tabs .chip { flex: none; }
 @media (max-width: 560px) { .riep-tabs { margin-left: -12px; margin-right: -12px; padding-left: 12px; padding-right: 12px; } }
+
+/* ---------- ordine manuale dei pacchi ---------- */
+.pacco-ordinabile { display: grid; grid-template-rows: 1fr auto; gap: 6px; border-radius: var(--radius); cursor: grab; min-width: 0; }
+.sposta-pacco { display: flex; justify-content: center; align-items: center; gap: 10px; }
+.sposta-pacco button { width: 44px; height: 32px; font-size: 1.2rem; }
+.pacco-ordinabile.dragging { opacity: .4; }
+.pacco-ordinabile.drop-target { outline: 3px solid var(--brand); outline-offset: 2px; }

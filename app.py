@@ -185,7 +185,8 @@ CREATE TABLE IF NOT EXISTS packages (
     email          TEXT,
     notes          TEXT,
     discount       REAL,              -- sconto assoluto in euro sul totale dei pezzi
-    shipping_cost  REAL               -- spese di spedizione forfettarie addebitate
+    shipping_cost  REAL,              -- spese di spedizione forfettarie addebitate
+    position       INTEGER            -- ordine scelto a mano; NULL = non ancora ordinato (sta in cima)
 );
 CREATE TABLE IF NOT EXISTS package_items (
     package_id INTEGER NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
@@ -272,6 +273,8 @@ def init_db() -> None:
         for col in ("discount", "shipping_cost"):
             if col not in pcols:
                 conn.execute(f"ALTER TABLE packages ADD COLUMN {col} REAL")
+        if "position" not in pcols:
+            conn.execute("ALTER TABLE packages ADD COLUMN position INTEGER")
         picols = {r[1] for r in conn.execute("PRAGMA table_info(package_items)")}
         if "original_price" not in picols:
             conn.execute("ALTER TABLE package_items ADD COLUMN original_price REAL")
@@ -1198,7 +1201,7 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
             "estimate": stima["price"] if stima else None,
             "photo": f"/uploads/{foto['filename']}" if foto else None,
         })
-    out = {k: row[k] for k in ("id", "created_on", "shipped_on", "received_on", "checked_on", "status",
+    out = {k: row[k] for k in ("id", "created_on", "shipped_on", "received_on", "checked_on", "status", "position",
                                *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
     out["shipped"] = row["shipped_on"] is not None
     out["items"] = items
@@ -1365,9 +1368,24 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
 def list_packages():
     db = get_db()
     rows = db.execute("""SELECT * FROM packages WHERE user_id = ?
-                         ORDER BY shipped_on IS NOT NULL, COALESCE(shipped_on, created_on) DESC, id DESC""",
+                         ORDER BY shipped_on IS NOT NULL, position IS NOT NULL, position, COALESCE(shipped_on, created_on) DESC, id DESC""",
                       (g.user["id"],)).fetchall()
     return jsonify([_package_out(db, r) for r in rows])
+
+
+@app.put("/api/packages/order")
+@login_required
+def order_packages():
+    """Salva l'ordine scelto a mano: `ids` elenca i pacchi dal primo all'ultimo."""
+    data = request.get_json(silent=True)
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+        abort(400, description="Ordine dei pacchi non valido.")
+    db = get_db()
+    db.executemany("UPDATE packages SET position = ? WHERE id = ? AND user_id = ?",
+                   [(pos, pid, g.user["id"]) for pos, pid in enumerate(ids)])
+    db.commit()
+    return "", 204
 
 
 @app.post("/api/packages")
@@ -1470,7 +1488,7 @@ def ship_package(pid: int):
     if not voci:
         abort(400, description="Il pacco è vuoto: aggiungi almeno un pezzo.")
     shipped_on = _date((request.get_json(silent=True) or {}).get("shipped_on")) or date.today().isoformat()
-    db.execute("UPDATE packages SET shipped_on = ?, status = 'spedito' WHERE id = ?", (shipped_on, pid))
+    db.execute("UPDATE packages SET shipped_on = ?, status = 'spedito', position = NULL WHERE id = ?", (shipped_on, pid))
     for v in voci:
         db.execute("UPDATE items SET sold = 1, sale_price = ?, sale_date = ?, buyer = ? WHERE id = ?",
                    (v["price"], shipped_on, row["recipient_name"], v["item_id"]))
@@ -1496,7 +1514,7 @@ def package_status(pid: int):
     if nuovo in ("preparazione", "preparato") and spedito:
         db.execute("""UPDATE items SET sold = 0, sale_price = NULL, sale_date = NULL, buyer = NULL
                       WHERE id IN (SELECT item_id FROM package_items WHERE package_id = ?)""", (pid,))
-        db.execute("UPDATE packages SET shipped_on = NULL WHERE id = ?", (pid,))
+        db.execute("UPDATE packages SET shipped_on = NULL, position = NULL WHERE id = ?", (pid,))
         _add_package_note(db, pid, f"Spedizione del {_data_txt(row['shipped_on'])} annullata: "
                                    f"pacco riportato a «{STATUS_LABELS[nuovo]}», pezzi non più venduti.")
     if nuovo not in ("preparazione", "preparato") and not spedito:
@@ -1700,7 +1718,7 @@ def backup_download():
             pezzi.append(item)
         pacchi = []
         for r in db.execute("SELECT * FROM packages WHERE user_id = ? ORDER BY id", (g.user["id"],)):
-            pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on",
+            pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on", "position",
                                        *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
             pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"], "original_price": v["original_price"]}
                               for v in db.execute("""SELECT item_id, price, original_price FROM package_items
@@ -1886,11 +1904,12 @@ def backup_restore():
                     stato = "preparazione"
                 indice = PACKAGE_STATUSES.index(stato)
                 cur = db.execute(
-                    """INSERT INTO packages (user_id, created_on, shipped_on, status, received_on, checked_on)
-                       VALUES (?, COALESCE(?, date('now', 'localtime')), ?, ?, ?, ?)""",
+                    """INSERT INTO packages (user_id, created_on, shipped_on, status, received_on, checked_on, position)
+                       VALUES (?, COALESCE(?, date('now', 'localtime')), ?, ?, ?, ?, ?)""",
                     (g.user["id"], _date(pk.get("created_on")), shipped_on, stato,
                      _date(pk.get("received_on")) if indice >= 3 else None,
-                     _date(pk.get("checked_on")) if indice >= 4 else None))
+                     _date(pk.get("checked_on")) if indice >= 4 else None,
+                     pk["position"] if isinstance(pk.get("position"), int) else None))
                 pid = cur.lastrowid
                 for pay in pk.get("pagamenti") or []:
                     if not isinstance(pay, dict) or pay.get("kind") not in PAYMENT_KINDS:
