@@ -759,6 +759,10 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
     condition = _text(form.get("condition"))
     if condition and condition not in CONDITIONS:
         abort(400, description="Stato non valido.")
+    # Prima nota, solo alla creazione (poi si gestiscono dalla scheda). Il multipart usa \r\n per gli a capo.
+    nota = _text(form.get("note", "").replace("\r\n", "\n")) if item_id is None else None
+    if nota and len(nota) > MAX_NOTE:
+        abort(400, description=f"La nota è troppo lunga (massimo {MAX_NOTE} caratteri).")
     sold, *vendita = _sale_values(db, item_id, form)
     values = (
         name,
@@ -785,6 +789,8 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
                                   height_cm, width_cm, depth_cm, weight_g)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (g.user["id"], *values))
         item_id = cur.lastrowid
+        if nota:
+            db.execute("INSERT INTO notes (item_id, text) VALUES (?, ?)", (item_id, nota))
     else:
         db.execute(
             """UPDATE items SET name=?, colour=?, collection=?, acquired_on=?, acquisition_price=?,

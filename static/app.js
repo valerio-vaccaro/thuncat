@@ -890,6 +890,15 @@ async function moduloPezzo(id) {
         <p class="hint">Ogni modifica di prezzo o data viene salvata nello storico delle stime.</p>
       </section>
 
+      ${it ? '' : `
+      <section class="panel">
+        <h2>Nota</h2>
+        <div class="note-form">
+          <textarea name="note" maxlength="2000" aria-label="Nota" placeholder="Facoltativa: difetti, provenienza, dettagli…"></textarea>
+        </div>
+        <p class="hint">Altre note si aggiungono dalla scheda del pezzo.</p>
+      </section>`}
+
       ${vendita}
 
       <div class="form-bar">

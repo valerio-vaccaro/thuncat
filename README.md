@@ -7,7 +7,7 @@ Backend in **Flask** + **SQLite**, interfaccia mobile-first in italiano.
 
 - **Collezione / Archivio**: i pezzi in collezione e quelli archiviati (venduti, o prenotati in un pacco «Preparato»).
 - **Ricerca** su nome, colore, collezione, venditore, acquirente e date.
-- **Nuovo pezzo / modifica**: nome, colore, collezione, data e prezzo d'acquisto, venditore, stima (prezzo e data, di default oggi).
+- **Nuovo pezzo / modifica**: nome, colore, collezione, data e prezzo d'acquisto, venditore, stima (prezzo e data, di default oggi). Alla creazione si può scrivere anche una prima nota.
 - **Vendita**: un pezzo non si segna venduto direttamente. Dalla sua scheda, «Aggiungi a un pacco» lo mette in un pacco non ancora spedito o in uno nuovo; diventa venduto quando lo stato del pacco passa a «Spedito». Le vendite senza pacco registrate in passato restano modificabili.
 - **Foto**: "Scatta foto" apre la fotocamera del telefono; "Dalla galleria" sceglie immagini esistenti; un'immagine copiata si incolla con Ctrl+V (Cmd+V) o con il pulsante "Incolla", visibile solo in HTTPS o su localhost. Più foto per pezzo. Le foto vengono ridimensionate sul telefono e di nuovo sul server (massimo 1600 px, JPEG).
 - **Modifica foto**: toccando una foto nel modulo si apre l'editor: ritaglio (libero, 1:1, 4:3, 3:4, 16:9), luce, contrasto, colore, calore, e annotazioni con penna (colore e spessore a scelta) o testo.
@@ -137,7 +137,7 @@ l'esecuzione se la precedente è ancora in corso. Esempio di crontab, ogni 2 ore
 | Metodo | Percorso | Descrizione |
 | --- | --- | --- |
 | GET | `/api/items?filter=collection\|archive\|all&q=` | Elenco con ricerca |
-| POST | `/api/items` | Crea (multipart: campi + `photos`) |
+| POST | `/api/items` | Crea (multipart: campi + `photos`; `note` = prima nota, facoltativa) |
 | GET | `/api/items/<id>` | Dettaglio |
 | PUT | `/api/items/<id>` | Modifica (multipart; `rimuovi_foto` = id da eliminare) |
 | DELETE | `/api/items/<id>` | Elimina pezzo e foto |
