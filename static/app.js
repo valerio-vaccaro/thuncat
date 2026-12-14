@@ -144,9 +144,9 @@ async function route() {
   }
   setChrome(true);
   // Le viste elenco (schede, tabella, riepilogo) sono la destinazione di "Indietro".
-  if (!a || a === 'pezzi' || a === 'tabella' || a === 'riepilogo') state.ultimaLista = location.hash || '#/pezzi/collezione';
+  if (!a || a === 'pezzi' || (a === 'tabella' && b !== 'pacchi') || a === 'riepilogo') state.ultimaLista = location.hash || '#/pezzi/collezione';
 
-  const navKey = (a === 'pacchi' || a === 'pacco' || a === 'pagamenti') ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
+  const navKey = (a === 'pacchi' || a === 'pacco' || a === 'pagamenti' || (a === 'tabella' && b === 'pacchi')) ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
   document.querySelectorAll('.nav a').forEach(el => el.classList.toggle('on', el.dataset.r === navKey));
 
   try {
@@ -155,6 +155,7 @@ async function route() {
     if (a === 'pacchi') return await listaPacchi();
     if (a === 'pagamenti') return await pagamentiPerDestinatario();
     if (a === 'pacco' && b) return await moduloPacco(b.startsWith('nuovo') ? null : b);
+    if (a === 'tabella' && b === 'pacchi') return await tabellaPacchi();
     if (a === 'tabella') return await tabella(b === 'archivio' ? 'archive' : 'collection');
     if (a === 'pezzo' && b) return await dettaglio(b);
     if (a === 'nuovo') return await moduloPezzo(null);
@@ -661,6 +662,7 @@ async function dettaglio(id) {
       <div class="actions">
         <a class="btn primary" href="#/modifica/${it.id}">Modifica</a>
         ${!it.sold && !it.package ? '<button class="btn soft" id="aggiungi-a-pacco" type="button">📦 Aggiungi a un pacco</button>' : ''}
+        ${it.reserved ? '<button class="btn soft" id="sposta-pacco" type="button">📦 Sposta in un altro pacco</button>' : ''}
         <button class="btn danger" id="elimina" type="button">Elimina</button>
       </div>
     </div>`);
@@ -700,18 +702,24 @@ async function dettaglio(id) {
     }
   }));
 
-  $('#aggiungi-a-pacco')?.addEventListener('click', async e => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    try {
-      const pacchi = await api('/api/packages');
-      if (btn.isConnected) sceltaPacco(it, pacchi.filter(p => !p.shipped));
-    } catch (err) {
-      toast(err.message, 'errore');
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  $('#aggiungi-a-pacco')?.addEventListener('click', e => apriSceltaPacco(e.currentTarget, {
+    titolo: 'Aggiungi a un pacco',
+    nuovo: `#/pacco/nuovo?pezzo=${it.id}`,
+    // Come dal modulo del pacco, la stima è il prezzo di partenza: si cambia nel pacco.
+    scegli: async dest => {
+      const p = await api(`/api/packages/${dest}/items`, json('POST', { item_id: it.id, price: stimaDi(it) }));
+      toast('Pezzo aggiunto al pacco');
+      location.hash = `#/pacco/${p.id}`;
+    },
+  }));
+  $('#sposta-pacco')?.addEventListener('click', e => apriSceltaPacco(e.currentTarget, {
+    titolo: 'Sposta in un altro pacco',
+    escluso: it.package.id,
+    scegli: async dest => {
+      const p = await spostaTraPacchi(it.package.id, it.id, dest);
+      if (dest === 'nuovo') location.hash = `#/pacco/${p.id}`; else dettaglio(it.id);
+    },
+  }));
 
   $('#elimina').addEventListener('click', async () => {
     if (!confirm(`Eliminare "${it.name}" e tutte le sue foto? L'operazione non si può annullare.`)) return;
@@ -724,6 +732,24 @@ async function dettaglio(id) {
     }
   });
 }
+
+/* ---------- pulsante Salva: colorato solo se c'è qualcosa da salvare ---------- */
+// Da chiamare quando il modulo cambia senza eventi propri (foto, etichette, pezzi del pacco, recapiti scelti dall'elenco).
+let controllaSalva = () => {};
+// `stato` restituisce una stringa con tutto ciò che si salva: confrontata con quella di partenza, il pulsante
+// torna neutro anche se le modifiche vengono annullate a mano. Restituisce la funzione che fissa la nuova partenza.
+function seguiModifiche(form, btn, stato, partenza = stato()) {
+  const controlla = () => {
+    const pulito = stato() === partenza;
+    btn.classList.toggle('senza-modifiche', pulito);
+    btn.title = pulito ? 'Nessuna modifica da salvare' : '';
+  };
+  controllaSalva = () => { if (btn.isConnected) controlla(); };
+  for (const ev of ['input', 'change', 'click', 'keyup', 'focusout']) form.addEventListener(ev, controlla);
+  controlla();
+  return salvato => { partenza = salvato; controllaSalva(); };
+}
+const campiModulo = form => [...form.elements].filter(el => el.name).map(el => [el.name, el.type === 'checkbox' ? el.checked : el.value]);
 
 /* ---------- modulo nuovo / modifica ---------- */
 async function moduloPezzo(id) {
@@ -906,6 +932,9 @@ async function moduloPezzo(id) {
   renderFoto();
   bindModulo(id);
   bindEtichette();
+  const form = $('#modulo');
+  seguiModifiche(form, $('#salva'), () => JSON.stringify([
+    campiModulo(form), state.tagsModulo, $('#tag-input').value.trim(), state.photos.map(f => (f.blob ? 'nuova' : f.id))]));
 }
 
 // Editor delle etichette del pezzo: chip con ×, campo con suggerimenti delle etichette già usate.
@@ -918,6 +947,7 @@ function renderEtichette() {
     return `<span class="tag tag-edit ${colore ? '' : 'tag-nuova'}" ${colore ? `style="--tag:${esc(colore)}"` : 'title="Etichetta nuova: il colore viene assegnato al salvataggio"'}>
       ${esc(nome)}<button type="button" data-togli-tag="${i}" aria-label="Togli l'etichetta ${esc(nome)}">×</button></span>`;
   }).join('');
+  controllaSalva();
 }
 function aggiungiEtichetta(testo) {
   const nome = testo.replace(/,/g, ' ').split(/\s+/).filter(Boolean).join(' ').slice(0, 40);
@@ -1055,7 +1085,20 @@ function suggerimenti(field, testo, nomeArticolo = '') {
    posizionato sopra la cella attiva (la tabella scorre, quindi non può stare dentro). */
 const CAMPI_COMBO = ['name', 'brand', 'colour', 'collection', 'seller', 'buyer', 'location'];
 let chiudiComboTabella = null;
-function comboTabella(corpo) {
+// Un nome conosciuto completa brand, colore e collezione se sono vuoti.
+function completaPezzo(tr, campo, valore) {
+  if (campo !== 'name') return;
+  const noto = state.suggestions?.names.find(n => n.name.trim().toLowerCase() === valore.trim().toLowerCase());
+  riempiVuoti(tr, { brand: noto?.brand, colour: noto?.colour, collection: noto?.collection });
+}
+function riempiVuoti(tr, valori) {
+  for (const [f, val] of Object.entries(valori)) {
+    const el = tr.querySelector(`[data-f="${f}"]`);
+    if (val && !el.value.trim()) el.value = val;
+  }
+}
+// `campi`: quelli con i suggerimenti; `completa(tr, campo, valore)` viene chiamata dopo una scelta dal menu.
+function comboTabella(corpo, campi, completa) {
   chiudiComboTabella?.();
   const fine = new AbortController();
   const list = document.createElement('ul');
@@ -1092,18 +1135,11 @@ function comboTabella(corpo) {
     if (!items[i]) return;
     const tr = input.closest('tr');
     input.value = items[i].value;
-    // Un nome conosciuto completa colore e collezione se sono vuoti.
-    if (input.dataset.f === 'name') {
-      const noto = state.suggestions?.names.find(n => n.name.trim().toLowerCase() === input.value.trim().toLowerCase());
-      for (const [f, val] of [['brand', noto?.brand], ['colour', noto?.colour], ['collection', noto?.collection]]) {
-        const el = tr.querySelector(`[data-f="${f}"]`);
-        if (val && !el.value.trim()) el.value = val;
-      }
-    }
+    completa(tr, input.dataset.f, input.value);
     chiudi();
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  const campo = el => el?.matches?.('input[data-f]') && CAMPI_COMBO.includes(el.dataset.f);
+  const campo = el => el?.matches?.('[data-f]') && campi.includes(el.dataset.f);
 
   corpo.addEventListener('focusin', e => { if (campo(e.target)) { input = e.target; mostra(false); } });
   corpo.addEventListener('input', e => { if (e.target === input) mostra(); });
@@ -1143,6 +1179,7 @@ function renderFoto() {
       </div>` : ''}
     </div>`;
   }).join('');
+  controllaSalva();
 }
 
 function spostaFoto(da, a) {
@@ -1387,16 +1424,20 @@ const COLONNE_TABELLA = [
   { nome: 'Note', tipo: 'note' },
 ];
 
+// Tabella mostrata ora (pezzi o pacchi): colonne e nomi per il conteggio delle righe.
+let tabellaAttiva = { colonne: COLONNE_TABELLA, uno: 'pezzo', molti: 'pezzi' };
+
 // Ordinamenti attivi, in ordine di priorità: [{col, dir}] con dir 1 crescente, -1 decrescente.
 let ordiniTabella = [];
 
 // Valore di una cella, letto dal controllo attuale (così filtri e ordinamenti tengono conto delle modifiche).
 function valoreCella(td, tipo) {
-  const el = td.querySelector('input, select');
+  const el = td.querySelector('input, select, textarea');
   switch (tipo) {
     case 'foto': return td.querySelector('img') ? 1 : 0;
     case 'note': return parseInt(td.textContent, 10) || 0;
     case 'bool': return el.checked ? 1 : 0;
+    case 'scelta': case 'importo': return Number(td.dataset.v); // sola lettura
     case 'numero': return el.value === '' ? null : Number(el.value);
     case 'testo': case 'data': case 'stato': return el.value.trim();
     default: return null;
@@ -1411,7 +1452,8 @@ function controlloFiltro(c, i, condizioni) {
     case 'stato': return select([['', 'Tutti'], ['__vuoto__', 'Non indicato'], ...condizioni.map(x => [esc(x), esc(x)])]);
     case 'bool': return select([['', 'Tutti'], ['1', 'Sì'], ['0', 'No']]);
     case 'foto': return select([['', 'Tutti'], ['1', 'Con foto'], ['0', 'Senza foto']]);
-    case 'numero': case 'note':
+    case 'scelta': return select([['', 'Tutti'], ...c.opzioni.map((t, n) => [n, esc(t)])]);
+    case 'numero': case 'importo': case 'note':
       return `<div class="f-range"><input type="number" step="any" placeholder="min" ${attr('min')}><input type="number" step="any" placeholder="max" ${attr('max')}></div>`;
     case 'data':
       return `<div class="f-range"><input type="date" title="da" ${attr('da')}><input type="date" title="a" ${attr('a')}></div>`;
@@ -1422,7 +1464,7 @@ function controlloFiltro(c, i, condizioni) {
 // Restituisce la condizione su un valore di colonna, o null se il filtro è vuoto.
 function predicatoColonna(i) {
   const leggi = ruolo => document.querySelector(`[data-fc="${i}"][data-ruolo="${ruolo}"]`)?.value.trim() ?? '';
-  switch (COLONNE_TABELLA[i].tipo) {
+  switch (tabellaAttiva.colonne[i].tipo) {
     case 'testo': {
       const q = leggi('main').toLowerCase();
       return q ? v => String(v ?? '').toLowerCase().includes(q) : null;
@@ -1432,11 +1474,11 @@ function predicatoColonna(i) {
       if (!q) return null;
       return v => (q === '__vuoto__' ? !v : v === q);
     }
-    case 'bool': case 'foto': {
+    case 'bool': case 'foto': case 'scelta': {
       const q = leggi('main');
       return q === '' ? null : v => String(v) === q;
     }
-    case 'numero': case 'note': {
+    case 'numero': case 'importo': case 'note': {
       const min = leggi('min'), max = leggi('max');
       if (min === '' && max === '') return null;
       return v => v != null && (min === '' || v >= Number(min)) && (max === '' || v <= Number(max));
@@ -1451,18 +1493,18 @@ function predicatoColonna(i) {
 }
 
 function applicaFiltri() {
-  const condizioni = COLONNE_TABELLA.map((_, i) => predicatoColonna(i));
+  const condizioni = tabellaAttiva.colonne.map((_, i) => predicatoColonna(i));
   const righe = [...document.querySelectorAll('#righe tr[data-id]')];
   let visibili = 0;
   for (const tr of righe) {
-    const ok = condizioni.every((p, i) => !p || p(valoreCella(tr.children[i], COLONNE_TABELLA[i].tipo)));
+    const ok = condizioni.every((p, i) => !p || p(valoreCella(tr.children[i], tabellaAttiva.colonne[i].tipo)));
     tr.hidden = !ok;
     if (ok) visibili++;
   }
   const conteggio = $('#conteggioTabella');
   if (conteggio) conteggio.textContent = righe.length === visibili
-    ? plur(righe.length, 'pezzo', 'pezzi')
-    : `${visibili} di ${plur(righe.length, 'pezzo', 'pezzi')}`;
+    ? plur(righe.length, tabellaAttiva.uno, tabellaAttiva.molti)
+    : `${visibili} di ${plur(righe.length, tabellaAttiva.uno, tabellaAttiva.molti)}`;
 }
 
 // Clic semplice: ordina solo per quella colonna (crescente → decrescente → nessun ordine).
@@ -1483,7 +1525,7 @@ function ordinaRighe(i, shift) {
   const righe = [...corpo.querySelectorAll('tr[data-id]')];
   righe.sort((a, b) => {
     for (const { col, dir } of ordiniTabella) {
-      const tipo = COLONNE_TABELLA[col].tipo;
+      const tipo = tabellaAttiva.colonne[col].tipo;
       const va = valoreCella(a.children[col], tipo), vb = valoreCella(b.children[col], tipo);
       const vuotoA = va === null || va === '', vuotoB = vb === null || vb === '';
       if (vuotoA || vuotoB) {
@@ -1512,14 +1554,39 @@ function aggiornaFrecce() {
 }
 
 async function tabella(filtro) {
-  const titolo = filtro === 'archive' ? 'Archivio' : 'Collezione';
   const [items, sugg] = await Promise.all([api(`/api/items?filter=${filtro}`), api('/api/suggestions')]);
   state.suggestions = sugg;
+  mostraTabella({
+    titolo: filtro === 'archive' ? 'Archivio' : 'Collezione',
+    schede: `#/pezzi/${filtro === 'archive' ? 'archivio' : 'collezione'}`,
+    colonne: COLONNE_TABELLA, uno: 'pezzo', molti: 'pezzi', vuoto: 'Nessun pezzo.',
+    righe: items.map(it => rigaTabella(it, sugg.conditions)),
+    condizioni: sugg.conditions,
+    hint: 'Cliccando una foto la ingrandisci.',
+    salva: salvaRiga,
+  });
+  const corpo = $('#righe');
+  comboTabella(corpo, CAMPI_COMBO, completaPezzo);
+  corpo.addEventListener('click', e => {
+    const thumb = e.target.closest('.t-thumb');
+    if (thumb) {
+      const img = thumb.querySelector('img');
+      apriZoom(thumb.dataset.full || img.src, img.alt);
+      return;
+    }
+    const elimina = e.target.closest('.t-elimina');
+    if (elimina) eliminaRiga(elimina.closest('tr'));
+  });
+}
+
+// Struttura comune alle tabelle di pezzi e pacchi: intestazioni, filtri, ordinamento e salvataggio riga per riga.
+function mostraTabella({ titolo, schede, colonne, uno, molti, vuoto, righe, condizioni = [], hint, salva }) {
+  tabellaAttiva = { colonne, uno, molti };
   ordiniTabella = [];
-  const intestazioni = COLONNE_TABELLA.map((c, i) => c.nome
+  const intestazioni = colonne.map((c, i) => c.nome
     ? `<th><button type="button" class="th-sort" data-ord-col="${i}">${c.nome}<span class="prio" aria-hidden="true"></span><span class="freccia" aria-hidden="true"></span></button></th>`
     : '<th></th>').join('');
-  const filtri = COLONNE_TABELLA.map((c, i) => `<th>${controlloFiltro(c, i, sugg.conditions)}</th>`).join('');
+  const filtri = colonne.map((c, i) => `<th>${controlloFiltro(c, i, condizioni)}</th>`).join('');
   render(`
     <header class="page-head">
       <div>
@@ -1527,8 +1594,8 @@ async function tabella(filtro) {
         <h1>${titolo}</h1>
       </div>
       <div class="head-side">
-        <a class="btn soft small" href="#/pezzi/${filtro === 'archive' ? 'archivio' : 'collezione'}">Vista schede</a>
-        <p class="muted small" id="conteggioTabella">${plur(items.length, 'pezzo', 'pezzi')}</p>
+        <a class="btn soft small" href="${schede}">Vista schede</a>
+        <p class="muted small" id="conteggioTabella">${plur(righe.length, uno, molti)}</p>
         <button type="button" class="btn ghost small" id="azzeraFiltri">Azzera filtri</button>
         <button type="button" class="btn ghost small" id="azzeraOrdine">Azzera ordine</button>
       </div>
@@ -1539,16 +1606,14 @@ async function tabella(filtro) {
           <tr>${intestazioni}</tr>
           <tr class="filtri">${filtri}</tr>
         </thead>
-        <tbody id="righe">${items.length
-          ? items.map(it => rigaTabella(it, sugg.conditions)).join('')
-          : `<tr><td colspan="${COLONNE_TABELLA.length}" class="muted">Nessun pezzo.</td></tr>`}</tbody>
+        <tbody id="righe">${righe.length ? righe.join('')
+          : `<tr><td colspan="${colonne.length}" class="muted">${vuoto}</td></tr>`}</tbody>
       </table>
     </div>
-    <p class="hint">Clicca un'intestazione per ordinare (crescente, decrescente, poi ordine originale). Shift+clic aggiunge un ordinamento secondario: il numero accanto alla freccia indica la priorità. Sotto ogni colonna c'è il filtro. Modifica direttamente i campi: la riga si evidenzia e Salva la aggiorna. Cliccando una foto la ingrandisci.</p>`);
+    <p class="hint">Clicca un'intestazione per ordinare (crescente, decrescente, poi ordine originale). Shift+clic aggiunge un ordinamento secondario: il numero accanto alla freccia indica la priorità. Sotto ogni colonna c'è il filtro. Modifica direttamente i campi: la riga si evidenzia e Salva la aggiorna. ${hint}</p>`);
 
   const corpo = $('#righe');
   corpo.querySelectorAll('tr[data-id]').forEach((tr, i) => { tr.dataset.ord = i; });
-  comboTabella(corpo);
   corpo.addEventListener('input', e => {
     const tr = e.target.closest('tr[data-id]');
     if (!tr) return;
@@ -1556,16 +1621,8 @@ async function tabella(filtro) {
     tr.querySelector('.t-salva').disabled = false;
   });
   corpo.addEventListener('click', e => {
-    const thumb = e.target.closest('.t-thumb');
-    if (thumb) {
-      const img = thumb.querySelector('img');
-      apriZoom(thumb.dataset.full || img.src, img.alt);
-      return;
-    }
-    const salva = e.target.closest('.t-salva');
-    if (salva) salvaRiga(salva.closest('tr'));
-    const elimina = e.target.closest('.t-elimina');
-    if (elimina) eliminaRiga(elimina.closest('tr'));
+    const b = e.target.closest('.t-salva');
+    if (b) salva(b.closest('tr'));
   });
 
   const testa = $('thead');
@@ -1765,7 +1822,7 @@ async function listaPacchi() {
         <p class="eyebrow">Pacchi</p>
         <h1>Prenotazioni</h1>
       </div>
-      <div class="head-side"><a class="btn soft small" href="#/pagamenti">Debiti e pagamenti</a><a class="btn primary small" href="#/pacco/nuovo">+ Nuovo pacco</a></div>
+      <div class="head-side"><a class="btn soft small solo-pc" href="#/tabella/pacchi">Vista tabella</a><a class="btn soft small" href="#/pagamenti">Debiti e pagamenti</a><a class="btn primary small" href="#/pacco/nuovo">+ Nuovo pacco</a></div>
     </header>
     <div class="search">${ICON.search}<input type="search" id="pacchi-cerca" placeholder="Cerca per nome, destinatario, tracking, locker, pezzo…" autocomplete="off" value="${esc(f.q)}"></div>
     <div class="chips-wrap pacchi-stati" role="group" aria-label="Filtra per stato" id="pacchi-stati"></div>
@@ -1835,6 +1892,102 @@ async function listaPacchi() {
     Object.assign(f, { ...FILTRI_PACCHI_VUOTI, stati: [], ordine: f.ordine });
     listaPacchi();
   });
+}
+
+/* ---------- vista tabella dei pacchi (computer): le informazioni, non il contenuto ---------- */
+// Nello stesso ordine delle celle di rigaPacco.
+const COLONNE_PACCHI = [
+  { nome: 'N.', tipo: 'importo' },
+  { nome: '', tipo: 'azioni' },
+  { nome: 'Stato', tipo: 'scelta', opzioni: STATI_PACCO.map(s => s.label) },
+  { nome: 'Nome', tipo: 'testo' },
+  { nome: 'Destinatario', tipo: 'testo' },
+  { nome: 'Cellulare', tipo: 'testo' },
+  { nome: 'Email', tipo: 'testo' },
+  { nome: 'Indirizzo', tipo: 'testo' },
+  { nome: 'Locker', tipo: 'testo' },
+  { nome: 'Vettore', tipo: 'testo' },
+  { nome: 'Tracking', tipo: 'testo' },
+  { nome: 'Creato il', tipo: 'data' },
+  { nome: 'Spedito il', tipo: 'data' },
+  { nome: 'Ricevuto il', tipo: 'data' },
+  { nome: 'Controllato il', tipo: 'data' },
+  { nome: 'Altezza (cm)', tipo: 'numero' },
+  { nome: 'Larghezza (cm)', tipo: 'numero' },
+  { nome: 'Profondità (cm)', tipo: 'numero' },
+  { nome: 'Peso (g)', tipo: 'numero' },
+  { nome: 'Sconto (€)', tipo: 'numero' },
+  { nome: 'Spese di spedizione (€)', tipo: 'numero' },
+  { nome: 'Note per la spedizione', tipo: 'testo' },
+  { nome: 'Pezzi', tipo: 'importo' },
+  { nome: 'Totale', tipo: 'importo' },
+  { nome: 'Da pagare', tipo: 'importo' },
+];
+
+async function tabellaPacchi() {
+  const [pacchi, sugg] = await Promise.all([api('/api/packages'), api('/api/suggestions')]);
+  state.suggestions = sugg;
+  mostraTabella({
+    titolo: 'Prenotazioni', schede: '#/pacchi',
+    colonne: COLONNE_PACCHI, uno: 'pacco', molti: 'pacchi', vuoto: 'Nessun pacco.',
+    righe: pacchi.map(rigaPacco),
+    hint: 'Stato, pezzi, prezzi e pagamenti si cambiano aprendo il pacco.',
+    salva: salvaRigaPacco,
+  });
+  comboTabella($('#righe'), ['recipient_name', 'phone', 'email', 'address', 'locker', 'carrier'], (tr, campo, valore) => {
+    // Come nel modulo: un destinatario già usato completa i recapiti vuoti, se il pacco non è spedito.
+    if (campo !== 'recipient_name' || tr.dataset.spedito) return;
+    const noto = sugg.recipients?.find(r => (r.recipient_name || '').trim().toLowerCase() === valore.trim().toLowerCase());
+    if (noto) riempiVuoti(tr, Object.fromEntries(['phone', 'email', 'address', 'locker', 'carrier'].map(f => [f, noto[f]])));
+  });
+}
+
+function rigaPacco(p) {
+  const v = x => esc(x ?? '');
+  const testo = (f, extra = '') => `<td><input type="text" autocomplete="off" data-f="${f}" value="${v(p[f])}"${extra}></td>`;
+  // Su più righe: un campo semplice perderebbe gli a capo.
+  const lungo = f => `<td><textarea rows="2" data-f="${f}">\n${v(p[f])}</textarea></td>`;
+  const numero = f => `<td><input type="number" inputmode="decimal" step="any" min="0" data-f="${f}" value="${v(p[f])}"></td>`;
+  const idx = indiceStato(p);
+  // Le date degli stati non ancora raggiunti si registrano cambiando lo stato.
+  const data = (f, da = 0) => `<td><input type="date" data-f="${f}" value="${v(p[f])}"${idx < da ? ' disabled title="Si registra cambiando lo stato del pacco"' : ' required'}></td>`;
+  const importo = (nome, n) => `<td class="t-importo" data-importo="${nome}" data-v="${n}">${euro(n)}</td>`;
+  return `<tr data-id="${p.id}"${p.shipped ? ' data-spedito="1"' : ''}>
+    <td data-v="${p.id}">${p.id}</td>
+    <td class="t-azioni"><button type="button" class="btn primary small t-salva" disabled>Salva</button><a class="btn soft small" href="#/pacco/${p.id}">Apri</a></td>
+    <td data-v="${idx}"><span class="badge st-${p.status}">${STATI_PACCO[idx].label}</span></td>
+    ${testo('name', ' maxlength="120"')}${testo('recipient_name')}${testo('phone')}${testo('email')}${lungo('address')}${testo('locker')}
+    ${testo('carrier')}${testo('tracking')}
+    ${data('created_on')}${data('shipped_on', 2)}${data('received_on', 3)}${data('checked_on', 4)}
+    ${['height_cm', 'width_cm', 'depth_cm', 'weight_g', 'discount', 'shipping_cost'].map(numero).join('')}
+    ${lungo('notes')}
+    <td class="t-importo" data-v="${p.items.length}">${p.items.length}</td>
+    ${importo('total', p.total)}${importo('remaining', p.remaining)}
+  </tr>`;
+}
+
+async function salvaRigaPacco(tr) {
+  // Senza `items` il server lascia il contenuto del pacco com'è. Le date non modificabili non si inviano.
+  const campi = [...tr.querySelectorAll('[data-f]:not(:disabled)')];
+  const nonValido = campi.find(el => el.validity.badInput);
+  if (nonValido) { toast('Controlla il valore evidenziato.', 'errore'); nonValido.focus(); return; }
+  const btn = tr.querySelector('.t-salva');
+  btn.disabled = true;
+  try {
+    const p = await api(`/api/packages/${tr.dataset.id}`, json('PUT', Object.fromEntries(campi.map(el => [el.dataset.f, el.value]))));
+    tr.classList.remove('dirty');
+    // Una data svuotata torna quella di prima; totale e residuo seguono sconto e spedizione.
+    campi.forEach(el => { el.value = p[el.dataset.f] ?? ''; });
+    tr.querySelectorAll('[data-importo]').forEach(td => {
+      td.dataset.v = p[td.dataset.importo];
+      td.textContent = euro(p[td.dataset.importo]);
+    });
+    toast('Pacco salvato');
+    api('/api/suggestions').then(sugg => { state.suggestions = sugg; }).catch(() => {});
+  } catch (err) {
+    toast(err.message, 'errore');
+    btn.disabled = false;
+  }
 }
 
 /* ---------- debiti e pagamenti, per destinatario e pacco ---------- */
@@ -1910,6 +2063,7 @@ async function pagamentiPerDestinatario() {
     ${sezione('Pacchi non spediti', pacchi.filter(p => !p.shipped), 'Nessun pacco da spedire.')}`);
 }
 
+let paccoSalvato = false;  // il pacco in modifica esiste già: solo allora si spostano i suoi pezzi
 let paccoPezzi = [];      // pezzi nel pacco in modifica: {id, name, ..., price}
 let paccoDisponibili = []; // pezzi non venduti e non già in un altro pacco
 
@@ -1921,6 +2075,8 @@ async function moduloPacco(id) {
   ]);
   state.suggestions = sugg;
   const spedito = !!p?.shipped;
+  id = p?.id ?? null;  // numero, anche se arriva dall'indirizzo come testo
+  paccoSalvato = !!p;
   paccoPezzi = (p?.items ?? []).map(i => ({ ...i, price: i.price ?? '' }));
   paccoDisponibili = disponibili.filter(it => !it.sold && (!it.package || it.package.id === p?.id));
   // Da un pezzo (dettaglio, "Aggiungi a un pacco"): #/pacco/nuovo?pezzo=12
@@ -2106,6 +2262,7 @@ async function moduloPacco(id) {
   $('#scegli-destinatario')?.addEventListener('click', () => sceltaDestinatario(sugg.recipients, r => {
     for (const f of ['recipient_name', 'phone', 'email', 'address', 'locker']) form.elements[f].value = r[f] ?? '';
     if (r.carrier && !form.elements.carrier.value.trim()) form.elements.carrier.value = r.carrier;
+    controllaSalva();
     toast(`Destinatario: ${r.recipient_name}`);
     form.elements.recipient_name.closest('.panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
   }));
@@ -2124,6 +2281,23 @@ async function moduloPacco(id) {
       // Il fuoco segue il pezzo spostato; in cima o in fondo passa alla freccia opposta.
       const frecce = [...e.currentTarget.querySelectorAll(`[data-sposta-pezzo="${a}"]`)];
       (frecce.find(x => !x.disabled && Number(x.dataset.verso) === verso) ?? frecce.find(x => !x.disabled))?.focus();
+      return;
+    }
+    const altro = e.target.closest('[data-altro-pacco]');
+    if (altro) {
+      const pezzo = paccoPezzi[Number(altro.dataset.altroPacco)].id;
+      apriSceltaPacco(altro, {
+        titolo: 'Sposta in un altro pacco',
+        escluso: id,
+        scegli: async dest => {
+          await salva();  // le modifiche del modulo non si perdono, e un pezzo appena aggiunto risulta nel pacco
+          const arrivo = await spostaTraPacchi(id, pezzo, dest);
+          if (dest === 'nuovo') { location.hash = `#/pacco/${arrivo.id}`; return; }
+          const y = window.scrollY;
+          await moduloPacco(id);
+          window.scrollTo({ top: y });
+        },
+      });
       return;
     }
     const b = e.target.closest('[data-togli-pezzo]');
@@ -2173,9 +2347,14 @@ async function moduloPacco(id) {
     return d;
   };
   const salva = async () => {
-    const d = dati();
-    return id ? api(`/api/packages/${id}`, json('PUT', d)) : api('/api/packages', json('POST', d));
+    const d = dati(), stato = statoModulo();
+    const salvato = await (id ? api(`/api/packages/${id}`, json('PUT', d)) : api('/api/packages', json('POST', d)));
+    segnaSalvato(stato);
+    return salvato;
   };
+  const statoModulo = () => JSON.stringify([campiModulo(form), paccoPezzi.map(i => [i.id, String(i.price)])]);
+  // Un pacco nuovo aperto da un pezzo ha già qualcosa da salvare.
+  const segnaSalvato = seguiModifiche(form, $('#salva-pacco'), statoModulo, !p && paccoPezzi.length ? null : statoModulo());
   const occupato = async (btn, fn) => {
     form.querySelectorAll('.form-bar button, [data-stato]').forEach(b => { b.dataset.eraDisabled = b.disabled ? '1' : ''; b.disabled = true; });
     try { await fn(); } catch (err) { toast(err.message, 'errore'); }
@@ -2415,6 +2594,7 @@ function spostaPezzoPacco(da, a, spedito) {
 }
 
 function renderPezziPacco(spedito) {
+  controllaSalva();
   const box = $('#pacco-pezzi');
   if (!paccoPezzi.length) {
     box.innerHTML = '<p class="muted">Nessun pezzo. Usa «Aggiungi pezzi» per sceglierli dalla collezione.</p>';
@@ -2436,7 +2616,10 @@ function renderPezziPacco(spedito) {
       </span>
       <label class="prezzo-pacco"><span class="sr-only">${spedito ? 'Prezzo di vendita' : 'Prezzo di tentata vendita'} di ${esc(i.name)}</span>
         <input type="number" inputmode="decimal" step="any" min="0" placeholder="Prezzo" data-prezzo="${n}" value="${esc(i.price)}">€</label>
-      ${spedito ? '' : `<button type="button" class="x-btn" data-togli-pezzo="${n}" aria-label="Togli ${esc(i.name)} dal pacco">×</button>`}
+      ${spedito ? '' : `<span class="azioni-pezzo">
+        ${paccoSalvato ? `<button type="button" class="x-btn altro-pacco" data-altro-pacco="${n}" title="Sposta in un altro pacco" aria-label="Sposta ${esc(i.name)} in un altro pacco">⇄</button>` : ''}
+        <button type="button" class="x-btn" data-togli-pezzo="${n}" title="Togli dal pacco" aria-label="Togli ${esc(i.name)} dal pacco">×</button>
+      </span>`}
     </li>`).join('')}</ul>
     <div class="pacco-totale"><span>Totale pezzi</span><strong id="pacco-totale"></strong></div>
     ${piu ? '<p class="hint">Le frecce (o il trascinamento) cambiano l\'ordine dei pezzi, anche nella nota in PDF. Si salva con il pacco.</p>' : ''}`;
@@ -2496,17 +2679,39 @@ function sceltaDestinatario(destinatari, scelto) {
   ov.querySelector('#cerca-dest').focus();
 }
 
-// Finestra per mettere un pezzo in un pacco non ancora spedito o in uno nuovo.
-function sceltaPacco(it, pacchi) {
+// Sposta un pezzo da un pacco a un altro (dest = id del pacco o «nuovo»): il prezzo resta lo stesso.
+async function spostaTraPacchi(da, pezzo, dest) {
+  const p = await api(`/api/packages/${da}/items/${pezzo}/move`, json('POST', { to: dest }));
+  toast(`Pezzo spostato: ${p.name || `pacco n. ${p.id}`}`);
+  return p;
+}
+
+// Carica i pacchi non ancora spediti e apre la finestra di scelta.
+async function apriSceltaPacco(btn, { escluso = null, ...opzioni }) {
+  btn.disabled = true;
+  try {
+    const pacchi = await api('/api/packages');
+    if (btn.isConnected) sceltaPacco(pacchi.filter(p => !p.shipped && p.id !== escluso), opzioni);
+  } catch (err) {
+    toast(err.message, 'errore');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Finestra per scegliere un pacco non ancora spedito o uno nuovo. `nuovo` è il link al modulo del pacco
+// nuovo; senza, anche il pacco nuovo passa da `scegli`, che riceve l'id del pacco oppure «nuovo».
+function sceltaPacco(pacchi, { titolo, nuovo, scegli }) {
   const ov = document.createElement('div');
   ov.className = 'sheet-overlay';
   ov.innerHTML = `
-    <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Aggiungi a un pacco">
+    <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="${titolo}">
       <div class="sheet-head">
-        <h2>Aggiungi a un pacco</h2>
+        <h2>${titolo}</h2>
         <button type="button" class="x-btn" data-chiudi aria-label="Chiudi">×</button>
       </div>
-      <a class="btn primary" href="#/pacco/nuovo?pezzo=${it.id}">+ Nuovo pacco</a>
+      ${nuovo ? `<a class="btn primary" href="${nuovo}">+ Nuovo pacco</a>`
+        : '<button type="button" class="btn primary" data-pacco="nuovo">+ Nuovo pacco</button>'}
       <ul class="scelta-lista dest-lista">${pacchi.map(p => `
         <li><button type="button" data-pacco="${p.id}">
           <span class="dest-iniziale" aria-hidden="true">${p.id}</span>
@@ -2515,7 +2720,7 @@ function sceltaPacco(it, pacchi) {
             <span class="muted small dest-riga">${esc(p.recipient_name) || 'Destinatario non indicato'}</span>
           </span>
           <span class="dest-meta muted small">${etichettaStato(p)}<br>${plur(p.items.length, 'pezzo', 'pezzi')} · ${euro(p.total)}</span>
-        </button></li>`).join('') || '<li class="muted" style="padding:12px">Nessun pacco da spedire: creane uno nuovo.</li>'}</ul>
+        </button></li>`).join('') || `<li class="muted" style="padding:12px">Nessun ${nuovo ? '' : 'altro '}pacco da spedire: creane uno nuovo.</li>`}</ul>
       <div class="sheet-foot">
         <button type="button" class="btn ghost" data-chiudi>Annulla</button>
       </div>
@@ -2532,17 +2737,14 @@ function sceltaPacco(it, pacchi) {
     const bottoni = ov.querySelectorAll('[data-pacco]');
     bottoni.forEach(x => { x.disabled = true; });
     try {
-      // Come dal modulo del pacco, la stima è il prezzo di partenza: si cambia nel pacco.
-      const p = await api(`/api/packages/${b.dataset.pacco}/items`, json('POST', { item_id: it.id, price: stimaDi(it) }));
-      toast('Pezzo aggiunto al pacco');
+      await scegli(b.dataset.pacco === 'nuovo' ? 'nuovo' : Number(b.dataset.pacco));
       chiudi();
-      location.hash = `#/pacco/${p.id}`;
     } catch (err) {
       toast(err.message, 'errore');
       bottoni.forEach(x => { x.disabled = false; });
     }
   });
-  ov.querySelector('a.btn').focus();
+  ov.querySelector('.btn.primary').focus();
 }
 
 // Finestra per scegliere i pezzi da aggiungere: ricerca e selezione multipla.
@@ -3458,7 +3660,7 @@ function pacchiHtml(pacchi, pannello, stat) {
   });
   const maggiori = [...spediti].sort((a, b) => b.total - a.total).slice(0, 5);
 
-  return `<h2 class="sez-titolo">Pacchi</h2>
+  return `
     <div class="stats stats-3">
       ${stat('Pacchi spediti', spediti.length, pacchi.length > spediti.length ? `${pacchi.length - spediti.length} ancora da spedire` : 'nessuno in attesa')}
       ${stat('Valore spedito', euro(somma(spediti, p => p.total)), spediti.length ? `${euro(somma(spediti, p => p.total) / spediti.length)} in media a pacco` : '')}
@@ -3564,14 +3766,9 @@ async function riepilogo() {
   const stat = (label, value, sub = '', extra = '') => `
     <div class="stat ${extra}"><span class="label">${label}</span><span class="value">${value}</span>${sub ? `<span class="sub">${esc(sub)}</span>` : ''}</div>`;
 
-  render(`
-    <header class="page-head">
-      <div>
-        <p class="eyebrow">Panoramica</p>
-        <h1>Riepilogo</h1>
-      </div>
-    </header>
-
+  // Schede del riepilogo: vendite e pacchi compaiono solo se ci sono.
+  const schede = [
+    { id: 'generale', nome: 'Generale', html: `
     <div class="stats">
       <div class="stat hero">
         <span class="label">Valore stimato della collezione</span>
@@ -3584,40 +3781,13 @@ async function riepilogo() {
       ${stat('Incassi', euro(s.revenue), 'dalle vendite')}
       ${stat('Margine', euro(s.margin), 'vendite − acquisto', margineClasse)}
     </div>
-
     <section class="panel" style="margin-bottom:16px">
       <h2>Classifiche</h2>
       <div class="classifiche" role="group" aria-label="Classifica">${CLASSIFICHE.map((c, i) => `
         <button type="button" class="chip ${i ? '' : 'on'}" data-classifica="${c.id}" aria-pressed="${!i}">${c.nome}</button>`).join('')}</div>
       <div id="classifica">${classificaHtml(tutti, CLASSIFICHE[0].id)}</div>
-    </section>
-
-    <h2 class="sez-titolo">Statistiche</h2>
-    <div class="stats stats-3">
-      ${stat('Stima media', attivi.length && conStima.length ? euro(conStima.reduce((t, it) => t + stimaDi(it), 0) / conStima.length) : '?', `su ${plur(conStima.length, 'pezzo stimato', 'pezzi stimati')}`)}
-      ${stat('Prezzo medio d\'acquisto', conCosto.length ? euro(conCosto.reduce((t, it) => t + it.acquisition_price, 0) / conCosto.length) : '?', `su ${plur(conCosto.length, 'pezzo', 'pezzi')} con prezzo`)}
-      ${stat('Rivalutazione', segnoPct(rival), rival == null ? 'servono stima e costo' : `stima vs costo su ${plur(confronto.length, 'pezzo', 'pezzi')}`, classeSegno(rival))}
-      ${stat('Con scatola', percento(attivi.filter(it => it.has_box).length, attivi.length), `${attivi.filter(it => it.has_box).length} di ${attivi.length}`)}
-      ${stat('Con foto', percento(attivi.filter(it => it.photos.length).length, attivi.length), `${attivi.filter(it => it.photos.length).length} di ${attivi.length}`)}
-      ${stat('Senza stima', s.without_estimate, s.without_estimate ? 'da valutare' : 'tutti stimati')}
-      ${stat('Stima mediana', conStima.length ? euro(mediana(perStima)) : '—', 'metà dei pezzi vale di più, metà di meno')}
-      ${stat('Concentrazione', totStima ? percento(perStima.slice(0, nTop).reduce((a, b) => a + b, 0), totStima) : '—', totStima ? `del valore ${nTop === 1 ? 'nel pezzo più prezioso' : `nei ${nTop} pezzi più preziosi`}` : 'nessuna stima')}
-      ${stat('Articoli diversi', articoli, attivi.length > articoli ? `${plur(attivi.length - articoli, 'copia', 'copie')} in più dello stesso articolo` : 'nessun doppione')}
-      ${stat('Ultimi 12 mesi', plur(recenti.length, 'acquisto', 'acquisti'), `per ${euro(somma(recenti, costoDi))}`)}
-      ${stat('Mese record', record ? etichettaMese(record[0], true) : '—', record ? plur(record[1], 'acquisto', 'acquisti') : 'servono le date d\'acquisto')}
-      ${stat('Stime da aggiornare', stimeVecchie, 'più vecchie di un anno')}
-    </div>
-
-    ${venduti.length ? `<h2 class="sez-titolo">Vendite</h2>
-    <div class="stats stats-3">
-      ${stat('Prezzo medio di vendita', conPrezzo.length ? euro(somma(conPrezzo, incassoDi) / conPrezzo.length) : '—', `su ${plur(conPrezzo.length, 'vendita', 'vendite')} con prezzo`)}
-      ${stat('Margine medio', conMargine.length ? segno(somma(conMargine, MARGINE) / conMargine.length) : '—', conMargine.length ? `a pezzo, su ${plur(conMargine.length, 'vendita', 'vendite')} con costo` : 'servono costo e prezzo', conMargine.length ? classeSegno(somma(conMargine, MARGINE)) : '')}
-      ${stat('Vendite in guadagno', percento(conMargine.filter(it => MARGINE(it) > 0).length, conMargine.length), `${conMargine.filter(it => MARGINE(it) > 0).length} di ${conMargine.length}`)}
-      ${stat('Tempo prima della vendita', tenuta.length ? durata(Math.round(media(tenuta))) : '—', tenuta.length ? `in media, su ${plur(tenuta.length, 'pezzo', 'pezzi')}` : 'servono le date')}
-      ${stat('Vendita rispetto alla stima', segnoPct(scarto), scarto == null ? 'servono stima e prezzo' : `su ${plur(venditaStima.length, 'pezzo stimato', 'pezzi stimati')}`, classeSegno(scarto))}
-      ${stat('Quota venduta', percento(venduti.length, tutti.length), `${venduti.length} di ${plur(tutti.length, 'pezzo', 'pezzi')} catalogati`)}
-    </div>` : ''}
-
+    </section>` },
+    { id: 'andamento', nome: 'Andamento', html: `
     <div class="viz-grid-layout">
       <section class="panel viz-panel viz-wide">
         <h2>Pezzi in collezione nel tempo</h2>
@@ -3647,6 +3817,23 @@ async function riepilogo() {
           ? `<p class="muted small">Solo acquisti e vendite con la data.<span class="viz-key"><i class="neg"></i>spesa</span> <span class="viz-key"><i class="pos"></i>incassi</span></p>${anniHtml(anni)}`
           : '<p class="muted">Servono le date d\'acquisto o di vendita.</p>'}
       </section>
+    </div>` },
+    { id: 'collezione', nome: 'Collezione', html: `
+    <div class="stats stats-3">
+      ${stat('Stima media', attivi.length && conStima.length ? euro(conStima.reduce((t, it) => t + stimaDi(it), 0) / conStima.length) : '?', `su ${plur(conStima.length, 'pezzo stimato', 'pezzi stimati')}`)}
+      ${stat('Prezzo medio d\'acquisto', conCosto.length ? euro(conCosto.reduce((t, it) => t + it.acquisition_price, 0) / conCosto.length) : '?', `su ${plur(conCosto.length, 'pezzo', 'pezzi')} con prezzo`)}
+      ${stat('Rivalutazione', segnoPct(rival), rival == null ? 'servono stima e costo' : `stima vs costo su ${plur(confronto.length, 'pezzo', 'pezzi')}`, classeSegno(rival))}
+      ${stat('Con scatola', percento(attivi.filter(it => it.has_box).length, attivi.length), `${attivi.filter(it => it.has_box).length} di ${attivi.length}`)}
+      ${stat('Con foto', percento(attivi.filter(it => it.photos.length).length, attivi.length), `${attivi.filter(it => it.photos.length).length} di ${attivi.length}`)}
+      ${stat('Senza stima', s.without_estimate, s.without_estimate ? 'da valutare' : 'tutti stimati')}
+      ${stat('Stima mediana', conStima.length ? euro(mediana(perStima)) : '—', 'metà dei pezzi vale di più, metà di meno')}
+      ${stat('Concentrazione', totStima ? percento(perStima.slice(0, nTop).reduce((a, b) => a + b, 0), totStima) : '—', totStima ? `del valore ${nTop === 1 ? 'nel pezzo più prezioso' : `nei ${nTop} pezzi più preziosi`}` : 'nessuna stima')}
+      ${stat('Articoli diversi', articoli, attivi.length > articoli ? `${plur(attivi.length - articoli, 'copia', 'copie')} in più dello stesso articolo` : 'nessun doppione')}
+      ${stat('Ultimi 12 mesi', plur(recenti.length, 'acquisto', 'acquisti'), `per ${euro(somma(recenti, costoDi))}`)}
+      ${stat('Mese record', record ? etichettaMese(record[0], true) : '—', record ? plur(record[1], 'acquisto', 'acquisti') : 'servono le date d\'acquisto')}
+      ${stat('Stime da aggiornare', stimeVecchie, 'più vecchie di un anno')}
+    </div>
+    <div class="viz-grid-layout">
       <section class="panel viz-panel">
         <h2>Pezzi per fascia di stima</h2>
         ${conStima.length ? fasceHtml(conStima) : '<p class="muted">Nessuna stima ancora.</p>'}
@@ -3659,7 +3846,6 @@ async function riepilogo() {
         ${dettaglioTagHtml(gruppiTag, coppieTag(attivi))}
       </section>` : ''}
       ${tutti.some(it => it.seller) ? pannello('seller', 'Tutti gli acquisti, anche i pezzi poi venduti.') : ''}
-      ${venduti.some(it => it.sale?.buyer) ? pannello('buyer') : ''}
       <section class="panel viz-panel viz-wide">
         <h2>Stima rispetto al costo, per collezione</h2>
         ${confronto.length
@@ -3672,11 +3858,22 @@ async function riepilogo() {
         <p class="muted small">Quanti pezzi in collezione hanno ogni informazione compilata.</p>
         ${completezzaHtml(attivi)}
       </section>` : ''}
+    </div>` },
+    venduti.length && { id: 'vendite', nome: 'Vendite', html: `
+    <div class="stats stats-3">
+      ${stat('Prezzo medio di vendita', conPrezzo.length ? euro(somma(conPrezzo, incassoDi) / conPrezzo.length) : '—', `su ${plur(conPrezzo.length, 'vendita', 'vendite')} con prezzo`)}
+      ${stat('Margine medio', conMargine.length ? segno(somma(conMargine, MARGINE) / conMargine.length) : '—', conMargine.length ? `a pezzo, su ${plur(conMargine.length, 'vendita', 'vendite')} con costo` : 'servono costo e prezzo', conMargine.length ? classeSegno(somma(conMargine, MARGINE)) : '')}
+      ${stat('Vendite in guadagno', percento(conMargine.filter(it => MARGINE(it) > 0).length, conMargine.length), `${conMargine.filter(it => MARGINE(it) > 0).length} di ${conMargine.length}`)}
+      ${stat('Tempo prima della vendita', tenuta.length ? durata(Math.round(media(tenuta))) : '—', tenuta.length ? `in media, su ${plur(tenuta.length, 'pezzo', 'pezzi')}` : 'servono le date')}
+      ${stat('Vendita rispetto alla stima', segnoPct(scarto), scarto == null ? 'servono stima e prezzo' : `su ${plur(venditaStima.length, 'pezzo stimato', 'pezzi stimati')}`, classeSegno(scarto))}
+      ${stat('Quota venduta', percento(venduti.length, tutti.length), `${venduti.length} di ${plur(tutti.length, 'pezzo', 'pezzi')} catalogati`)}
     </div>
-
-    ${pacchi.length ? pacchiHtml(pacchi, pannello, stat) : ''}
-
-    <section class="panel" style="margin-top:16px">
+    <div class="viz-grid-layout">
+      ${venduti.some(it => it.sale?.buyer) ? pannello('buyer') : ''}
+    </div>` },
+    pacchi.length && { id: 'pacchi', nome: 'Pacchi', html: pacchiHtml(pacchi, pannello, stat) },
+    { id: 'backup', nome: 'Backup', html: `
+    <section class="panel">
       <h2>Backup</h2>
       <p class="muted small">Il backup ZIP contiene tutti i tuoi pezzi, con stime, note e foto.</p>
       <div class="photo-actions" style="margin-top:12px">
@@ -3691,7 +3888,22 @@ async function riepilogo() {
         <p class="muted small">Elimina per sempre tutti i tuoi pezzi, foto, stime, note, etichette e pacchi con pagamenti e tracciamenti. Il profilo resta. Scarica prima un backup.</p>
         <button type="button" class="btn danger" id="cancella-tutto">Cancella tutti i dati…</button>
       </div>
-    </section>`);
+    </section>` },
+  ].filter(Boolean);
+  // La scheda aperta sta nell'indirizzo (#/riepilogo/vendite), così resta tornando indietro o ricaricando.
+  const richiesta = location.hash.split('/')[2];
+  let aperta = schede.some(t => t.id === richiesta) ? richiesta : schede[0].id;
+
+  render(`
+    <header class="page-head">
+      <div>
+        <p class="eyebrow">Panoramica</p>
+        <h1>Riepilogo</h1>
+      </div>
+    </header>
+    <div class="riep-tabs" role="tablist" aria-label="Sezioni del riepilogo">${schede.map(t => `
+      <button type="button" class="chip" role="tab" id="tab-${t.id}" data-tab="${t.id}" aria-controls="riep-${t.id}">${t.nome}</button>`).join('')}</div>
+    ${schede.map(t => `<div role="tabpanel" id="riep-${t.id}" aria-labelledby="tab-${t.id}">${t.html}</div>`).join('')}`);
 
   // Grafici: cambio misura, tooltip al passaggio, ridisegno della linea al ridimensionamento.
   const fine = new AbortController();
@@ -3718,13 +3930,49 @@ async function riepilogo() {
   app.addEventListener('focusin', e => { const el = e.target.closest('[data-tip]'); if (el) tipDa(el); }, { signal: fine.signal });
   app.addEventListener('focusout', nascondiTip, { signal: fine.signal });
   window.addEventListener('scroll', nascondiTip, { passive: true, signal: fine.signal });
-  for (const [sel, dati, asse] of [['#viz-andamento', serie, ASSE_PEZZI], ['#viz-valore', valore, ASSE_EURO]]) {
-    const box = $(sel);
-    if (!box) continue;
-    disegnaAndamento(box, dati, asse);
-    let w = box.clientWidth;
-    window.addEventListener('resize', () => { if (box.clientWidth !== w) { w = box.clientWidth; disegnaAndamento(box, dati, asse); } }, { signal: fine.signal });
-  }
+  // I grafici prendono la larghezza del riquadro: si disegnano quando la scheda è visibile e se la larghezza cambia.
+  const andamenti = [['#viz-andamento', serie, ASSE_PEZZI], ['#viz-valore', valore, ASSE_EURO]]
+    .map(([sel, dati, asse]) => ({ box: $(sel), dati, asse, w: 0 })).filter(g => g.box);
+  const disegna = () => {
+    for (const g of andamenti) {
+      const w = g.box.clientWidth;
+      if (w && w !== g.w) { g.w = w; disegnaAndamento(g.box, g.dati, g.asse); }
+    }
+  };
+  window.addEventListener('resize', disegna, { signal: fine.signal });
+
+  const tabs = [...app.querySelectorAll('[data-tab]')];
+  const apriScheda = id => {
+    aperta = id;
+    for (const t of tabs) {
+      const on = t.dataset.tab === id;
+      t.classList.toggle('on', on);
+      t.setAttribute('aria-selected', on);
+      t.tabIndex = on ? 0 : -1;
+      $(`#riep-${t.dataset.tab}`).hidden = !on;
+    }
+    nascondiTip();
+    disegna();
+    disegna();  // i grafici appena disegnati possono far comparire la barra di scorrimento, che restringe i riquadri
+  };
+  const scegliScheda = t => {
+    apriScheda(t.dataset.tab);
+    t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    // Senza hashchange: i dati sono già caricati.
+    history.replaceState(null, '', `#/riepilogo/${aperta}`);
+    state.ultimaLista = location.hash;
+  };
+  const barra = $('.riep-tabs');
+  barra.addEventListener('click', e => { const t = e.target.closest('[data-tab]'); if (t) scegliScheda(t); });
+  barra.addEventListener('keydown', e => {
+    const i = tabs.indexOf(e.target), n = tabs.length;
+    const a = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[e.key];
+    if (i < 0 || a === undefined) return;
+    e.preventDefault();
+    tabs[a].focus();
+    scegliScheda(tabs[a]);
+  });
+  apriScheda(aperta);
 
   $('#cancella-tutto').addEventListener('click', confermaCancellazioneTotale);
   $('#ripristino').addEventListener('change', async e => {

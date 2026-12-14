@@ -1335,6 +1335,8 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
         _riordina_pezzi(db, pid, data.get("items"))
         return pid
 
+    if row is not None and "items" not in data:
+        return pid  # solo le informazioni (vista tabella): il contenuto resta com'è
     voci = data.get("items")
     if not isinstance(voci, list):
         abort(400, description="Elenco dei pezzi non valido.")
@@ -1424,6 +1426,36 @@ def add_package_item(pid: int):
                (pid, item_id, _money(data.get("price")), pid))
     db.commit()
     return jsonify(_package_out(db, _fetch_package(db, pid))), 201
+
+
+@app.post("/api/packages/<int:pid>/items/<int:item_id>/move")
+@login_required
+def move_package_item(pid: int, item_id: int):
+    """Sposta un pezzo in fondo a un altro pacco, o in uno nuovo (`to` = "nuovo"). Nessuno dei due dev'essere spedito.
+
+    Il prezzo resta quello del pacco di partenza. Restituisce il pacco di arrivo.
+    """
+    db = get_db()
+    if _fetch_package(db, pid)["shipped_on"]:
+        abort(400, description="Il pacco è già spedito: non si possono spostare i suoi pezzi.")
+    if db.execute("SELECT 1 FROM package_items WHERE package_id = ? AND item_id = ?", (pid, item_id)).fetchone() is None:
+        abort(404, description="Il pezzo non è in questo pacco.")
+    data = request.get_json(silent=True)
+    dest = data.get("to") if isinstance(data, dict) else None
+    if dest == "nuovo":
+        dest = db.execute("INSERT INTO packages (user_id, created_on) VALUES (?, date('now', 'localtime'))",
+                          (g.user["id"],)).lastrowid
+    elif not isinstance(dest, int):
+        abort(400, description="Pacco di destinazione non valido.")
+    elif dest == pid:
+        abort(400, description="Il pezzo è già in questo pacco.")
+    elif _fetch_package(db, dest)["shipped_on"]:
+        abort(400, description="Il pacco di destinazione è già spedito: non si possono aggiungere pezzi.")
+    db.execute("""UPDATE package_items SET package_id = ?,
+                         position = (SELECT COALESCE(MAX(position), -1) + 1 FROM package_items WHERE package_id = ?)
+                  WHERE package_id = ? AND item_id = ?""", (dest, dest, pid, item_id))
+    db.commit()
+    return jsonify(_package_out(db, _fetch_package(db, dest)))
 
 
 @app.post("/api/packages/<int:pid>/ship")
