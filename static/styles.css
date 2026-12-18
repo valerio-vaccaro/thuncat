@@ -201,6 +201,7 @@ p { margin: 0; }
   display: grid; gap: 16px;
   grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
 }
+.grid > .grid-titolo { grid-column: 1 / -1; margin: 14px 0 0; overflow-wrap: anywhere; }
 .card {
   display: flex; flex-direction: column;
   background: var(--surface); border-radius: var(--radius); overflow: hidden;

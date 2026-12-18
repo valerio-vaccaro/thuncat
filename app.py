@@ -648,7 +648,7 @@ def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     notes = [dict(r) for r in db.execute(
         "SELECT id, text, created_at FROM notes WHERE item_id = ? ORDER BY id DESC", (iid,))]
     pacco = db.execute(
-        """SELECT p.id, p.shipped_on, p.status, p.name, pi.price FROM package_items pi
+        """SELECT p.id, p.shipped_on, p.status, p.name, p.recipient_name, pi.price FROM package_items pi
            JOIN packages p ON p.id = pi.package_id WHERE pi.item_id = ?""", (iid,)).fetchone()
     return {
         "id": iid,
@@ -676,6 +676,7 @@ def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
         # Prenotato: è in un pacco non ancora spedito, e quindi sta in archivio.
         "reserved": _is_reserved(pacco),
         "package": {"id": pacco["id"], "name": pacco["name"], "status": pacco["status"],
+                    "recipient_name": pacco["recipient_name"],
                     "shipped": pacco["shipped_on"] is not None, "price": pacco["price"]} if pacco else None,
     }
 

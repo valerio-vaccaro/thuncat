@@ -5,7 +5,7 @@ Backend in **Flask** + **SQLite**, interfaccia mobile-first in italiano.
 
 ## Funzioni
 
-- **Collezione / Archivio**: i pezzi in collezione e quelli archiviati (venduti, o prenotati in un pacco non ancora spedito).
+- **Collezione / Archivio**: i pezzi in collezione e quelli archiviati (venduti, o prenotati in un pacco non ancora spedito). Le schede mostrano la stima; per i pezzi venduti il prezzo di vendita finale, con l'eventuale stima sotto in piccolo. La scheda **Per collezione** mostra lo stesso elenco, con gli stessi filtri, diviso per collezioni; in Archivio c'è anche **Per destinatario** (quello del pacco, o l'acquirente per le vendite senza pacco).
 - **Ricerca** su nome, colore, collezione, venditore, acquirente e date.
 - **Nuovo pezzo / modifica**: nome, colore, collezione, data e prezzo d'acquisto, venditore, stima (prezzo e data, di default oggi). Alla creazione si può scrivere anche una prima nota.
 - **Vendita**: un pezzo non si segna venduto direttamente. Dalla sua scheda, «Aggiungi a un pacco» lo mette in un pacco non ancora spedito o in uno nuovo; diventa venduto quando lo stato del pacco passa a «Spedito». Le vendite senza pacco registrate in passato restano modificabili.

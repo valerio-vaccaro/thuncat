@@ -62,6 +62,7 @@ const state = {
   removedPhotoIds: [],  // id delle foto da eliminare al salvataggio
   previewUrls: [],
   pagina: 1,            // pagina della collezione/archivio
+  divisione: null,      // come è diviso l'elenco: chiave di DIVISIONI, null = elenco unico
   firmaPagina: '',      // vista e filtri a cui si riferisce `pagina`: se cambiano si torna alla prima
 };
 
@@ -127,7 +128,7 @@ async function ridimensiona(file, max = 1600) {
 /* ---------- router (hash) ---------- */
 async function route() {
   revokePreviews();
-  const [a, b] = location.hash.replace(/^#\/?/, '').split('/');
+  const [a, b, c] = location.hash.replace(/^#\/?/, '').split('/');
 
   if (!state.user) {
     try { state.user = await api('/api/me'); } catch { state.user = null; }
@@ -150,7 +151,7 @@ async function route() {
   document.querySelectorAll('.nav a').forEach(el => el.classList.toggle('on', el.dataset.r === navKey));
 
   try {
-    if (!a || a === 'pezzi') return await lista(b === 'archivio' ? 'archive' : 'collection');
+    if (!a || a === 'pezzi') return await lista(b === 'archivio' ? 'archive' : 'collection', c);
     if (a === 'riepilogo') return await riepilogo();
     if (a === 'pacchi') return await listaPacchi();
     if (a === 'pagamenti') return await pagamentiPerDestinatario();
@@ -169,7 +170,10 @@ async function route() {
 /* ---------- elenco ---------- */
 let cercaTimer;
 
-async function lista(filtro) {
+async function lista(filtro, divisione) {
+  const viste = VISTE_LISTA[filtro];
+  state.divisione = viste.includes(divisione) ? divisione : null;
+  const base = `#/pezzi/${filtro === 'archive' ? 'archivio' : 'collezione'}`;
   const titolo = filtro === 'archive' ? 'Archivio' : 'Collezione';
   const sottotitolo = filtro === 'archive' ? 'Pezzi venduti e prenotati' : 'Pezzi in collezione';
   render(`
@@ -183,6 +187,11 @@ async function lista(filtro) {
         <p id="conteggio" class="muted small"></p>
       </div>
     </header>
+    <nav class="riep-tabs" aria-label="Viste dell'elenco">${[null, ...viste].map(v => {
+      const on = v === state.divisione;
+      return `
+      <a class="chip ${on ? 'on' : ''}" href="${v ? `${base}/${v}` : base}"${on ? ' aria-current="page"' : ''}>${v ? DIVISIONI[v].titolo : 'Tutti i pezzi'}</a>`;
+    }).join('')}</nav>
     <div class="search combo">${ICON.search}
       <input id="cerca" type="search" placeholder="Cerca per nome, brand, colore, collezione…" autocomplete="off"
         role="combobox" aria-autocomplete="list" aria-controls="cerca-sugg" aria-expanded="false" value="${esc(state.q)}">
@@ -478,7 +487,7 @@ function mostraLista(filtro) {
   const items = ultimiPezzi.filter(it => passa(it));
   $('#conteggio').textContent = plur(items.length, 'pezzo', 'pezzi');
   // Cambiati vista o filtri: si riparte dalla prima pagina (tornando da un pezzo invece la pagina resta).
-  const firma = JSON.stringify([filtro, state.q.trim(), ...CHIAVI_FILTRI.map(k => state[k])]);
+  const firma = JSON.stringify([filtro, state.divisione, state.q.trim(), ...CHIAVI_FILTRI.map(k => state[k])]);
   if (firma !== state.firmaPagina) { state.firmaPagina = firma; state.pagina = 1; }
   const pagine = perPagina ? Math.max(1, Math.ceil(items.length / perPagina)) : 1;
   state.pagina = Math.min(Math.max(1, state.pagina), pagine);
@@ -491,7 +500,38 @@ function mostraLista(filtro) {
     return;
   }
   const da = perPagina ? (state.pagina - 1) * perPagina : 0;
-  griglia.innerHTML = (perPagina ? items.slice(da, da + perPagina) : items).map(cardPezzo).join('');
+  const pagina = elenco => (perPagina ? elenco.slice(da, da + perPagina) : elenco);
+  griglia.innerHTML = state.divisione ? grigliaDivisa(items, pagina, DIVISIONI[state.divisione]) : pagina(items).map(cardPezzo).join('');
+}
+
+// Destinatario di un pezzo archiviato: quello del pacco, o l'acquirente delle vendite senza pacco.
+const destinatarioDi = it => (it.package?.recipient_name || it.sale?.buyer || '').trim().replace(/\s+/g, ' ');
+
+// Modi di dividere l'elenco; il nome è anche l'ultima parte dell'indirizzo della scheda.
+const DIVISIONI = {
+  'per-collezione': { ...FILTRI_RAPIDI.coll, titolo: 'Per collezione' },
+  'per-destinatario': { titolo: 'Per destinatario', chiave: it => normalizza(destinatarioDi(it)), etichetta: destinatarioDi, vuoto: 'Destinatario non indicato' },
+};
+const VISTE_LISTA = { collection: ['per-collezione'], archive: ['per-collezione', 'per-destinatario'] };
+
+// Pezzi divisi in gruppi, in ordine alfabetico e con quelli senza valore in fondo.
+// Un gruppo che prosegue nella pagina dopo ripete il titolo; il numero conta tutti i suoi pezzi.
+function grigliaDivisa(items, pagina, f) {
+  const gruppi = new Map();
+  for (const it of items) {
+    const k = f.chiave(it);
+    if (!gruppi.has(k)) gruppi.set(k, []);
+    gruppi.get(k).push(it);
+  }
+  const ordinati = [...gruppi].sort(([a], [b]) => (a === '') - (b === '') || a.localeCompare(b, 'it', { numeric: true }));
+  let attuale = null;
+  return pagina(ordinati.flatMap(([, pezzi]) => pezzi)).map(it => {
+    const k = f.chiave(it);
+    const titolo = k === attuale ? '' : `
+      <h2 class="sez-titolo grid-titolo">${k === '' ? f.vuoto : esc(f.etichetta(gruppi.get(k)[0]))} <span class="muted small">${plur(gruppi.get(k).length, 'pezzo', 'pezzi')}</span></h2>`;
+    attuale = k;
+    return titolo + cardPezzo(it);
+  }).join('');
 }
 
 // Barra sotto la griglia: pezzi per pagina, intervallo mostrato e numeri di pagina.
@@ -527,6 +567,8 @@ function cardPezzo(it) {
     ? `<img src="${esc(mini(it.photos[0].url))}" alt="${esc(it.name)}" loading="lazy">`
     : '<div class="placeholder">🏺</div>';
   const est = it.latest_estimate;
+  // Venduto: conta il prezzo finale (quello del pacco, rettifiche comprese); la stima resta sotto, in piccolo.
+  const prezzo = (n, nome) => `<span class="price">${euro(n)}</span> <span class="muted small">${nome}</span>`;
   const sottotitolo = [it.collection, it.colour].filter(Boolean).join(' · ') || ' ';
   return `<a class="card ${it.sold ? 'is-sold' : ''}" href="#/pezzo/${it.id}">
     <div class="card-img">
@@ -542,7 +584,8 @@ function cardPezzo(it) {
       <h3>${esc(it.name)}</h3>
       <div class="sub">${esc(sottotitolo)}</div>
       <div class="card-foot">
-        ${est ? `<span class="price">${euro(est.price)}</span> <span class="muted small">stima</span>` : '<span class="price">?</span> <span class="muted small">stima</span>'}
+        ${prezzo(it.sold ? it.sale.price : est?.price, it.sold ? 'vendita' : 'stima')}
+        ${it.sold && est ? `<div class="muted small">stima ${euro(est.price)}</div>` : ''}
       </div>
     </div>
   </a>`;
