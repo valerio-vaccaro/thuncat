@@ -907,6 +907,11 @@ def uploads(filename: str):
 
 # ---------- API pezzi ----------
 
+def _chiave_articolo(row: sqlite3.Row) -> tuple[str, str]:
+    """Pezzi uguali: stesso nome e stesso colore, senza distinguere maiuscole né spazi ai bordi."""
+    return row["name"].strip().casefold(), (row["colour"] or "").strip().casefold()
+
+
 def _copies(db: sqlite3.Connection, row: sqlite3.Row) -> list[dict]:
     """Altri pezzi dello stesso articolo (stesso nome), con il confronto del colore."""
     key = row["name"].casefold()
@@ -945,7 +950,7 @@ def list_items():
     terms = request.args.get("q", "").casefold().split()
     db = get_db()
     all_rows = _user_items(db)
-    counts = Counter(r["name"].casefold() for r in all_rows)  # pezzi per articolo
+    counts = Counter(_chiave_articolo(r) for r in all_rows)  # pezzi per articolo
     # Pezzi prenotati (in un pacco non ancora spedito): vanno in archivio insieme ai venduti.
     prenotati = {r["item_id"] for r in db.execute(
         """SELECT pi.item_id FROM package_items pi JOIN packages p ON p.id = pi.package_id
@@ -969,7 +974,7 @@ def list_items():
             if not all(t in haystack for t in terms):
                 continue
         item = _item_out(db, row)
-        item["article_count"] = counts[row["name"].casefold()]
+        item["article_count"] = counts[_chiave_articolo(row)]
         out.append(item)
     out.sort(key=lambda i: i["name"].casefold())
     return jsonify(out)

@@ -574,7 +574,7 @@ function cardPezzo(it) {
     <div class="card-img">
       ${img}
       ${it.sold ? '<span class="ribbon">Venduto</span>' : it.reserved ? '<span class="ribbon reserved">Prenotato</span>' : ''}
-      ${it.article_count > 1 ? `<span class="copies-badge" title="Pezzi di questo articolo">×${it.article_count}</span>` : ''}
+      ${it.article_count > 1 ? `<span class="copies-badge" title="Pezzi uguali: stesso nome e stesso colore">×${it.article_count}</span>` : ''}
       ${it.tags?.length || it.photos.length > 1 ? `<div class="card-bottom">
         <div class="card-tags">${tagsFoto(it.tags, 3)}</div>
         ${it.photos.length > 1 ? `<span class="count">${it.photos.length} foto</span>` : ''}
