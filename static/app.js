@@ -2062,23 +2062,33 @@ async function salvaRigaPacco(tr) {
 }
 
 /* ---------- debiti e pagamenti, per destinatario e pacco ---------- */
-// Il pagato in più su un pacco non riduce il debito degli altri: i due importi restano separati.
+// Solo pacchi con un debito: quelli saldati o pagati in più non compaiono e non entrano nei totali.
 const totaliPagamenti = pacchi => ({
   totale: somma(pacchi, p => p.total),
   pagato: somma(pacchi, p => p.paid),
-  debito: somma(pacchi, p => Math.max(0, p.remaining)),
-  inPiu: somma(pacchi, p => Math.max(0, -p.remaining)),
+  debito: somma(pacchi, p => p.remaining),
 });
 
+function debitiPerDestinatario(pacchi) {
+  // Stesso destinatario anche con maiuscole o accenti diversi, come nei filtri dei pacchi.
+  const gruppi = new Map();
+  for (const p of pacchi) {
+    const k = normalizza(p.recipient_name).trim();
+    if (!gruppi.has(k)) gruppi.set(k, { nome: (p.recipient_name || '').trim(), pacchi: [] });
+    gruppi.get(k).pacchi.push(p);
+  }
+  return [...gruppi.values()].map(g => ({ ...g, t: totaliPagamenti(g.pacchi) }))
+    .sort((a, b) => b.t.debito - a.t.debito || a.nome.localeCompare(b.nome, 'it'));
+}
+
 async function pagamentiPerDestinatario() {
-  const pacchi = await api('/api/packages');
+  const pacchi = (await api('/api/packages')).filter(p => p.remaining > 0);
 
   const importi = t => `
     <dl class="deb-importi">
       <div><dt>Totale</dt><dd>${euro(t.totale)}</dd></div>
       <div><dt>Pagato</dt><dd>${euro(t.pagato)}</dd></div>
-      <div><dt>Debito</dt><dd class="${t.debito ? 'da-pagare' : 'saldato'}">${euro(t.debito)}</dd></div>
-      ${t.inPiu ? `<div><dt>Pagato in più</dt><dd>${euro(t.inPiu)}</dd></div>` : ''}
+      <div><dt>Debito</dt><dd class="da-pagare">${euro(t.debito)}</dd></div>
     </dl>`;
   const rigaPacco = p => `
     <li class="deb-pacco">
@@ -2097,15 +2107,7 @@ async function pagamentiPerDestinatario() {
     </li>`;
 
   const sezione = (titolo, elenco, vuoto) => {
-    // Stesso destinatario anche con maiuscole o accenti diversi, come nei filtri dei pacchi.
-    const gruppi = new Map();
-    for (const p of elenco) {
-      const k = normalizza(p.recipient_name).trim();
-      if (!gruppi.has(k)) gruppi.set(k, { nome: (p.recipient_name || '').trim(), pacchi: [] });
-      gruppi.get(k).pacchi.push(p);
-    }
-    const righe = [...gruppi.values()].map(g => ({ ...g, t: totaliPagamenti(g.pacchi) }))
-      .sort((a, b) => b.t.debito - a.t.debito || a.nome.localeCompare(b.nome, 'it'));
+    const righe = debitiPerDestinatario(elenco);
     return `
       <section class="deb-sezione">
         <h2 class="sez-titolo">${titolo} <span class="muted small">${plur(elenco.length, 'pacco', 'pacchi')}</span></h2>
@@ -2122,6 +2124,22 @@ async function pagamentiPerDestinatario() {
       </section>`;
   };
 
+  const celle = (n, t) => `
+    <td>${n}</td><td>${euro(t.totale)}</td><td>${euro(t.pagato)}</td><td class="da-pagare">${euro(t.debito)}</td>`;
+  const riepilogo = () => `
+    <section class="deb-sezione">
+      <h2 class="sez-titolo">Riepilogo per destinatario</h2>
+      <div class="panel deb-riepilogo">
+        <table>
+          <thead><tr><th scope="col">Destinatario</th><th scope="col">Pacchi</th><th scope="col">Totale</th><th scope="col">Pagato</th><th scope="col">Debito</th></tr></thead>
+          <tbody>${debitiPerDestinatario(pacchi).map(g => `
+            <tr><th scope="row">${esc(g.nome) || 'Destinatario non indicato'}</th>${celle(g.pacchi.length, g.t)}</tr>`).join('')}
+          </tbody>
+          <tfoot><tr><th scope="row">Totale</th>${celle(pacchi.length, totaliPagamenti(pacchi))}</tr></tfoot>
+        </table>
+      </div>
+    </section>`;
+
   render(`
     <header class="page-head">
       <div>
@@ -2130,8 +2148,10 @@ async function pagamentiPerDestinatario() {
       </div>
       <div class="head-side"><a class="btn soft small" href="#/pacchi">Tutti i pacchi</a></div>
     </header>
-    ${sezione('Pacchi spediti', pacchi.filter(p => p.shipped), 'Nessun pacco spedito.')}
-    ${sezione('Pacchi non spediti', pacchi.filter(p => !p.shipped), 'Nessun pacco da spedire.')}`);
+    ${pacchi.length ? `${riepilogo()}
+    ${sezione('Pacchi spediti', pacchi.filter(p => p.shipped), 'Nessun debito sui pacchi spediti.')}
+    ${sezione('Pacchi non spediti', pacchi.filter(p => !p.shipped), 'Nessun debito sui pacchi non spediti.')}`
+    : '<div class="empty">Nessun pacco con debiti da saldare.</div>'}`);
 }
 
 let paccoSalvato = false;  // il pacco in modifica esiste già: solo allora si spostano i suoi pezzi

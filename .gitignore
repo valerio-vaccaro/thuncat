@@ -226,3 +226,4 @@ uploads
 *.db
 *.bak
 .aggiorna.lock
+.secret_key
