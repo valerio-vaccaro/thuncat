@@ -143,8 +143,8 @@ function blocchiPacco(p, o) {
     b.push({ testo: [i.brand, i.collection, i.colour].filter(Boolean).join(' · '), px: 24, dopo: 10 });
   });
   if (o.prezzi) {
-    // Come nella nota in PDF: sconto e spedizione solo se entrano nel totale, così i conti tornano.
-    const spedizione = p.shipping_excluded ? 0 : p.shipping_cost;
+    // Come nella nota in PDF: solo le spese di spedizione caricate, quelle reali sono per uso interno.
+    const spedizione = p.shipping_cost;
     b.push({ linea: true });
     if (p.discount || spedizione) b.push({ testo: 'Totale pezzi', px: 28, destra: euro(p.items_total) });
     if (p.discount) b.push({ testo: 'Sconto', px: 28, destra: euro(-p.discount) });

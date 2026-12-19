@@ -2152,7 +2152,8 @@ const COLONNE_PACCHI = [
   { nome: 'Profondità (cm)', tipo: 'numero' },
   { nome: 'Peso (g)', tipo: 'numero' },
   { nome: 'Sconto (€)', tipo: 'numero' },
-  { nome: 'Spese di spedizione (€)', tipo: 'numero' },
+  { nome: 'Spedizione caricata (€)', tipo: 'numero' },
+  { nome: 'Spedizione reale (€)', tipo: 'numero' },
   { nome: 'Note per la spedizione', tipo: 'testo' },
   { nome: 'Pezzi', tipo: 'importo' },
   { nome: 'Totale', tipo: 'importo' },
@@ -2195,7 +2196,7 @@ function rigaPacco(p) {
     ${testo('name', ' maxlength="120"')}${testo('recipient_name')}${testo('phone')}${testo('email')}${lungo('address')}${testo('locker')}
     ${testo('carrier')}${testo('tracking')}
     ${data('created_on')}${data('shipped_on', 2)}${data('received_on', 3)}${data('checked_on', 4)}
-    ${['height_cm', 'width_cm', 'depth_cm', 'weight_g', 'discount', 'shipping_cost'].map(numero).join('')}
+    ${['height_cm', 'width_cm', 'depth_cm', 'weight_g', 'discount', 'shipping_cost', 'shipping_real'].map(numero).join('')}
     ${lungo('notes')}
     <td class="t-importo" data-v="${p.items.length}">${p.items.length}</td>
     ${importo('total', p.total)}${importo('remaining', p.remaining)}
@@ -2391,15 +2392,14 @@ async function moduloPacco(id) {
           <label class="field">Sconto (€)
             <input name="discount" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${v('discount')}">
           </label>
-          <label class="field">Spese di spedizione (€)
-            <input name="shipping_cost" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${v('shipping_cost')}">
+          <label class="field">Spese di spedizione caricate (€)
+            <input name="shipping_cost" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${p?.shipping_cost ?? 0}">
           </label>
-          <label class="switch full">
-            <input type="checkbox" name="shipping_excluded" ${p?.shipping_excluded ? 'checked' : ''}>
-            <span class="track"></span>
-            <span>Non aggiungere spesa al totale</span>
+          <label class="field">Spese di spedizione reali (€)
+            <input name="shipping_real" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${p?.shipping_real ?? 0}">
           </label>
         </div>
+        <p class="hint">Le spese caricate si sommano sempre al totale. Quelle reali servono solo a te: non entrano nel totale, nella nota in PDF o nelle etichette.</p>
         <div class="pacco-totale"><span>Totale pacco</span><strong id="pacco-totale-finale"></strong></div>
         ${spedito ? `
         <label class="field" style="margin-top:14px">Motivo della rettifica
@@ -2604,12 +2604,10 @@ async function moduloPacco(id) {
   elenco.addEventListener('dragend', fineTrascinamento);
   $('#aggiungi-pezzi')?.addEventListener('click', () => sceltaPezzi(() => renderPezziPacco(spedito)));
   for (const f of ['discount', 'shipping_cost']) form.elements[f].addEventListener('input', aggiornaTotalePacco);
-  form.elements.shipping_excluded.addEventListener('change', aggiornaTotalePacco);
   aggiornaTotalePacco();
 
   const dati = () => {
     const d = Object.fromEntries([...form.elements].filter(el => el.name).map(el => [el.name, el.value]));
-    d.shipping_excluded = form.elements.shipping_excluded.checked;
     d.items = paccoPezzi.map(i => ({ item_id: i.id, price: i.price }));
     return d;
   };
@@ -2850,7 +2848,7 @@ function aggiornaTotalePacco() {
   const form = $('#modulo-pacco');
   const fin = $('#pacco-totale-finale');
   if (!fin || !form) return;
-  const spedizione = form.elements.shipping_excluded?.checked ? 0 : num(form.elements.shipping_cost?.value);
+  const spedizione = num(form.elements.shipping_cost?.value);
   fin.textContent = euro(Math.round((tot - num(form.elements.discount?.value) + spedizione) * 100) / 100);
 }
 
@@ -3910,7 +3908,9 @@ function pacchiHtml(pacchi, pannello, stat) {
   const tempi = (da, a) => spediti.filter(p => p[da] && p[a] && p[a] >= p[da]).map(p => giorniTra(p[da], p[a]));
   const preparazione = tempi('created_on', 'shipped_on'), consegna = tempi('shipped_on', 'received_on');
   const daIncassare = spediti.filter(p => p.remaining > 0);
-  const scontati = spediti.filter(p => p.discount), addebitati = spediti.filter(p => p.shipping_cost && !p.shipping_excluded);
+  const scontati = spediti.filter(p => p.discount), addebitati = spediti.filter(p => p.shipping_cost);
+  // La differenza conta solo i pacchi con la spesa reale: zero vuol dire non indicata.
+  const conReale = spediti.filter(p => p.shipping_real), diffSpedizioni = somma(conReale, p => p.shipping_cost - p.shipping_real);
   const rettifiche = spediti.flatMap(p => p.items).filter(i => i.original_price != null);
   const diffRettifiche = somma(rettifiche, i => (i.price ?? 0) - i.original_price);
   const inMedia = (t, uno, molti) => (t.length ? `in media, su ${plur(t.length, uno, molti)}` : 'servono le date');
@@ -3938,7 +3938,8 @@ function pacchiHtml(pacchi, pannello, stat) {
       ${stat('Tempo di preparazione', tempo(preparazione), inMedia(preparazione, 'pacco spedito', 'pacchi spediti'))}
       ${stat('Tempo di consegna', tempo(consegna), inMedia(consegna, 'pacco ricevuto', 'pacchi ricevuti'))}
       ${stat('Sconti concessi', euro(somma(scontati, p => p.discount)), `su ${plur(scontati.length, 'pacco', 'pacchi')}`)}
-      ${stat('Spedizioni addebitate', euro(somma(addebitati, p => p.shipping_cost)), `su ${plur(addebitati.length, 'pacco', 'pacchi')}`)}
+      ${stat('Spedizioni caricate', euro(somma(addebitati, p => p.shipping_cost)), `su ${plur(addebitati.length, 'pacco', 'pacchi')}`)}
+      ${stat('Spedizioni reali', euro(somma(conReale, p => p.shipping_real)), conReale.length ? `su ${plur(conReale.length, 'pacco', 'pacchi')} · differenza ${segno(diffSpedizioni)}` : 'nessuna spesa indicata')}
       ${stat('Rettifiche di prezzo', segno(diffRettifiche), `su ${plur(rettifiche.length, 'pezzo', 'pezzi')} dopo la spedizione`, classeSegno(diffRettifiche))}
     </div>
     <div class="viz-grid-layout">

@@ -186,8 +186,8 @@ CREATE TABLE IF NOT EXISTS packages (
     email          TEXT,
     notes          TEXT,
     discount       REAL,              -- sconto assoluto in euro sul totale dei pezzi
-    shipping_cost  REAL,              -- spese di spedizione forfettarie addebitate
-    shipping_excluded INTEGER NOT NULL DEFAULT 0,  -- 1 = le spese di spedizione non si sommano al totale
+    shipping_cost  REAL DEFAULT 0,    -- spese di spedizione caricate: sempre sommate al totale
+    shipping_real  REAL NOT NULL DEFAULT 0,  -- spese di spedizione reali: solo per uso interno
     position       INTEGER            -- ordine scelto a mano; NULL = non ancora ordinato (sta in cima)
 );
 CREATE TABLE IF NOT EXISTS package_items (
@@ -300,8 +300,12 @@ def init_db() -> None:
         for col in ("discount", "shipping_cost"):
             if col not in pcols:
                 conn.execute(f"ALTER TABLE packages ADD COLUMN {col} REAL")
-        if "shipping_excluded" not in pcols:
-            conn.execute("ALTER TABLE packages ADD COLUMN shipping_excluded INTEGER NOT NULL DEFAULT 0")
+        if "shipping_real" not in pcols:
+            conn.execute("ALTER TABLE packages ADD COLUMN shipping_real REAL NOT NULL DEFAULT 0")
+            if "shipping_excluded" in pcols:
+                # Le spese prima escluse dal totale diventano spese reali: il totale dei pacchi non cambia.
+                conn.execute("""UPDATE packages SET shipping_real = COALESCE(shipping_cost, 0), shipping_cost = 0,
+                                shipping_excluded = 0 WHERE shipping_excluded = 1""")
         if "position" not in pcols:
             conn.execute("ALTER TABLE packages ADD COLUMN position INTEGER")
         picols = {r[1] for r in conn.execute("PRAGMA table_info(package_items)")}
@@ -1271,7 +1275,7 @@ PACKAGE_TEXT = ("name", "carrier", "tracking", "recipient_name", "address", "loc
 PACKAGE_NUM = (("height_cm", "Altezza"), ("width_cm", "Larghezza"), ("depth_cm", "Profondità"), ("weight_g", "Peso"))
 # Stati del pacco, in ordine. In «preparazione» e in «preparato» i pezzi sono
 # prenotati e in archivio, da «spedito» in poi sono venduti (sempre in archivio).
-PACKAGE_MONEY = ("discount", "shipping_cost")  # sconto assoluto e spese di spedizione forfettarie
+PACKAGE_MONEY = ("discount", "shipping_cost", "shipping_real")  # sconto assoluto, spese di spedizione caricate e reali
 PACKAGE_STATUSES = ("preparazione", "preparato", "spedito", "ricevuto", "controllato")
 STATUS_LABELS = {"preparazione": "In preparazione", "preparato": "Preparato", "spedito": "Spedito",
                  "ricevuto": "Ricevuto", "controllato": "Controllato"}
@@ -1308,9 +1312,8 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     out["shipped"] = row["shipped_on"] is not None
     out["items"] = items
     out["items_total"] = round(sum(i["price"] or 0 for i in items), 2)
-    out["shipping_excluded"] = bool(row["shipping_excluded"])
-    spedizione = 0 if out["shipping_excluded"] else row["shipping_cost"] or 0
-    out["total"] = round(out["items_total"] - (row["discount"] or 0) + spedizione, 2)
+    out["shipping_cost"] = row["shipping_cost"] or 0
+    out["total"] = round(out["items_total"] - (row["discount"] or 0) + out["shipping_cost"], 2)
     out["payments"] = [dict(r) for r in db.execute(
         "SELECT id, date, amount, kind, note FROM package_payments WHERE package_id = ? ORDER BY date, id",
         (row["id"],))]
@@ -1412,9 +1415,10 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     values = {k: _text(data.get(k)) for k in PACKAGE_TEXT}
     values["email"] = email
     values.update({k: _number(data.get(k), etichetta) for k, etichetta in PACKAGE_NUM})
-    values.update({k: _money(data.get(k)) for k in PACKAGE_MONEY})
-    if "shipping_excluded" in data:  # la vista tabella non lo invia: resta com'era
-        values["shipping_excluded"] = int(_bool(data["shipping_excluded"]))
+    values["discount"] = _money(data.get("discount"))
+    for k in ("shipping_cost", "shipping_real"):
+        if k in data:  # se manca resta com'era
+            values[k] = _money(data[k]) or 0
     created_on = _date(data.get("created_on"))
     row = _fetch_package(db, pid) if pid is not None else None
     shipped = row is not None and row["shipped_on"] is not None
@@ -1827,7 +1831,6 @@ def backup_download():
         for r in db.execute("SELECT * FROM packages WHERE user_id = ? ORDER BY id", (g.user["id"],)):
             pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on", "position",
                                        *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
-            pacco["shipping_excluded"] = bool(r["shipping_excluded"])
             pacco["uuid"] = r["uuid"]
             pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"], "original_price": v["original_price"]}
                               for v in db.execute("""SELECT item_id, price, original_price FROM package_items
@@ -2041,7 +2044,10 @@ def backup_restore():
                 campi = {k: _text(pk.get(k)) for k in PACKAGE_TEXT}
                 campi.update({k: _number(pk.get(k), e) for k, e in PACKAGE_NUM})
                 campi.update({k: _money(pk.get(k)) for k in PACKAGE_MONEY})
-                campi["shipping_excluded"] = int(_bool(pk.get("shipping_excluded")))
+                for k in ("shipping_cost", "shipping_real"):
+                    campi[k] = campi[k] or 0
+                if _bool(pk.get("shipping_excluded")):  # backup di prima: spese escluse dal totale
+                    campi["shipping_real"], campi["shipping_cost"] = campi["shipping_cost"], 0
                 db.execute(f"UPDATE packages SET {', '.join(f'{k} = ?' for k in campi)} WHERE id = ?",
                            (*campi.values(), pid))
                 tr = pk.get("tracciamento")
