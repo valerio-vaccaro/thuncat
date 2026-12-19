@@ -366,13 +366,35 @@ input:focus { border-color: var(--brand-2); box-shadow: 0 0 0 4px rgba(184, 100,
 
 .timeline { list-style: none; margin: 0; padding: 0 0 0 6px; position: relative; }
 .timeline::before { content: ""; position: absolute; left: 10px; top: 8px; bottom: 8px; width: 2px; background: var(--line); }
-.timeline li { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0 8px 26px; }
+.timeline li { position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0 8px 26px; }
 .timeline li::before {
-  content: ""; position: absolute; left: 4px; top: 50%; transform: translateY(-50%);
+  content: ""; position: absolute; left: 4px; top: 10px;
   width: 14px; height: 14px; border-radius: 50%; background: var(--surface); border: 3px solid var(--gold);
 }
 .timeline li:first-child::before { border-color: var(--brand); background: var(--brand); }
 .timeline strong { font-size: 1.02rem; }
+.stima-nota { flex: 1 0 100%; min-width: 0; margin-top: -8px; font-size: .88rem; }
+.stima-nota p { margin: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.stima-nota p a { color: var(--brand); text-decoration: underline; }
+.stima-nota .link-btn { border: 0; background: none; padding: 4px 0; color: var(--muted); font: inherit; font-size: .8rem; cursor: pointer; text-decoration: underline; }
+.stima-nota .link-btn.del { margin-left: 12px; color: var(--danger); }
+.stima-media { display: flex; justify-content: space-between; gap: 12px; margin: 10px 0 0; padding: 10px 0 0 32px; border-top: 1px solid var(--line); }
+.stime-altri-titolo { margin: 16px 0 4px; font-size: .95rem; }
+.stime-altri { list-style: none; margin: 0; padding: 0; }
+.stime-altri li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; }
+.stime-altri li > span { min-width: 0; overflow-wrap: anywhere; }
+.stime-altri .muted { display: block; }
+.stime-altri strong { white-space: nowrap; }
+.stime-altri + .copies-list { margin-top: 8px; }
+.pill.prezzo-stima { background: none; border: 1px dashed var(--gold); color: var(--ink); }
+.pill.prezzo-vendita { background: var(--sold); border: 1px solid var(--sold); color: #fff; }
+.stima-nota-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.stima-nota-form input {
+  flex: 1 1 200px; min-width: 0; padding: 8px 12px; border-radius: 12px; font: inherit; font-size: 16px;
+  color: var(--ink); background: var(--surface-2); border: 1px solid var(--line);
+}
+.stima-form { display: grid; gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.stima-form .btn { justify-self: end; }
 
 /* ---------- riepilogo ---------- */
 .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-bottom: 22px; }

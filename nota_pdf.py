@@ -355,7 +355,9 @@ def package_pdf(p: dict, upload_dir: Path, status_order: tuple, status_labels: d
             righe.append([foto or _Segnaposto(), info, prezzo])
         n_pezzi = len(righe)
         # Righe di riepilogo: subtotale, sconto e spedizione solo se presenti e se la nota non è a blocco.
-        sconto, spedizione = p.get("discount") or 0, p.get("shipping_cost") or 0
+        # Le spese escluse dal totale non compaiono: i conti della nota devono tornare.
+        sconto = p.get("discount") or 0
+        spedizione = 0 if p.get("shipping_excluded") else p.get("shipping_cost") or 0
         if not a_blocco and (sconto or spedizione):
             righe.append(["", Paragraph("Totale pezzi", st["right"]), Paragraph(_euro(p["items_total"]), st["right"])])
             if sconto:

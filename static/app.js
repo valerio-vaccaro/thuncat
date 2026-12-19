@@ -8,6 +8,9 @@ const dataIt = s => s ? new Date(s + 'T00:00:00').toLocaleDateString('it-IT', { 
 const oggi = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
 const orDefault = (v, fallback) => (v === undefined ? fallback : (v ?? ''));
 const plur = (n, uno, molti) => `${n} ${n === 1 ? uno : molti}`;
+// Testo con gli indirizzi http(s) cliccabili; la punteggiatura finale resta fuori dal link.
+const conLink = s => String(s ?? '').split(/(https?:\/\/[^\s<>"]*[^\s<>"'.,;:!?)\]])/i).map((p, i) =>
+  (i % 2 ? `<a href="${esc(p)}" target="_blank" rel="noopener noreferrer">${esc(p)}</a>` : esc(p))).join('');
 const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const misureTesto = it => {
   const parti = [];
@@ -605,8 +608,45 @@ async function dettaglio(id) {
   const storico = [...it.estimates].reverse();
   const storicoHtml = storico.length
     ? `<ol class="timeline">${storico.map(e => `
-        <li><strong>${euro(e.price)}</strong><span class="muted small">${dataIt(e.date)}</span></li>`).join('')}</ol>`
+        <li><strong>${euro(e.price)}</strong><span class="muted small">${dataIt(e.date)}</span>
+          <div class="stima-nota">
+            ${e.note ? `<p>${conLink(e.note)}</p>` : ''}
+            <button class="link-btn" type="button" data-nota-stima="${e.id}">${e.note ? 'Modifica nota' : '+ Nota o link'}</button>
+            <button class="link-btn del" type="button" data-del-stima="${e.id}">Elimina</button>
+          </div></li>`).join('')}</ol>
+      ${storico.length > 1 ? `<p class="stima-media"><span>Media di ${storico.length} stime</span><strong>${euro(storico.reduce((t, e) => t + e.price, 0) / storico.length)}</strong></p>` : ''}`
     : '<p class="muted">Nessuna stima ancora.</p>';
+
+  // Prezzi degli altri pezzi con lo stesso nome (questo è escluso): quello di vendita se venduto, altrimenti la stima più recente.
+  const valori = it.copies.map(c => ({ ...c, vendita: c.sale_price != null, valore: c.sale_price ?? c.estimate })).filter(c => c.valore != null);
+  const confrontoPrezzi = (titolo, copie) => {
+    const prezzi = copie.map(c => c.valore), vendite = copie.filter(c => c.vendita).length, stime = copie.length - vendite;
+    const min = Math.min(...prezzi), max = Math.max(...prezzi);
+    const base = [stime && plur(stime, 'stima', 'stime'), vendite && plur(vendite, 'vendita', 'vendite')].filter(Boolean).join(' e ');
+    const dettaglio = !copie.length ? 'nessuna stima o vendita'
+      : `${copie.length > 1 ? 'media di ' : ''}${base}${min < max ? ` · da ${euro(min)} a ${euro(max)}` : ''}`;
+    return `<li><span>${titolo}<span class="muted small">${dettaglio}</span></span>
+      <strong>${copie.length ? euro(somma(copie, c => c.valore) / copie.length) : '—'}</strong></li>`;
+  };
+  const prezziAltri = it.copies.length ? `
+        <h3 class="stime-altri-titolo">Prezzi di altri pezzi</h3>
+        <ul class="stime-altri">
+          ${confrontoPrezzi('Stesso nome', valori)}
+          ${it.colour ? confrontoPrezzi(`Stesso nome e colore (${esc(it.colour)})`, valori.filter(c => c.same_colour)) : ''}
+        </ul>
+        ${valori.length ? `<ul class="copies-list">${valori.map(c => `
+          <li><a href="#/pezzo/${c.id}">
+            <span class="thumb-sm">${c.photo ? `<img src="${esc(mini(c.photo))}" alt="" loading="lazy">` : '🏺'}</span>
+            <span class="cinfo">
+              <strong>${esc(c.colour) || 'Colore non indicato'}</strong>
+              <span class="muted small">${[esc(c.collection) || 'Senza collezione', c.vendita && c.sale_date ? `venduto il ${dataIt(c.sale_date)}` : '',
+                c.vendita && c.estimate != null ? `stima ${euro(c.estimate)}` : ''].filter(Boolean).join(' · ')}</span>
+            </span>
+            <span class="pills-col">
+              <strong>${euro(c.valore)}</strong>
+              <span class="pill ${c.vendita ? 'prezzo-vendita' : 'prezzo-stima'}">${c.vendita ? 'Vendita' : 'Stima'}</span>
+            </span>
+          </a></li>`).join('')}</ul>` : ''}` : '';
 
   const sameN = it.copies.filter(c => c.same_colour).length + 1;
   const diffN = it.copies.length - (sameN - 1);
@@ -693,6 +733,21 @@ async function dettaglio(id) {
       <section class="panel">
         <h2>Stime</h2>
         ${storicoHtml}
+        ${prezziAltri}
+        <form id="stima-form" class="stima-form" novalidate>
+          <div class="grid-2">
+            <label class="field">Valore stimato (€)
+              <input name="price" type="number" inputmode="decimal" step="0.01" min="0">
+            </label>
+            <label class="field">Data della stima
+              <input name="date" type="date" value="${oggi()}">
+            </label>
+            <label class="field full">Nota o link
+              <input name="note" type="text" maxlength="1000" autocomplete="off" placeholder="Facoltativo: fonte, asta, https://…">
+            </label>
+          </div>
+          <button class="btn primary small" type="submit">Aggiungi stima</button>
+        </form>
       </section>
       <section class="panel">
         <h2>Note</h2>
@@ -721,6 +776,59 @@ async function dettaglio(id) {
       $('#contatore').textContent = `${idx + 1} / ${it.photos.length}`;
     }, { passive: true });
   }
+
+  $('#stima-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const { price, date, note } = e.target.elements;
+    if (!price.value) { toast('Inserisci il valore stimato.', 'errore'); price.focus(); return; }
+    const btn = e.submitter ?? e.target.querySelector('[type="submit"]');
+    btn.disabled = true;  // un doppio tocco non registra due stime
+    try {
+      await api(`/api/items/${it.id}/estimates`, json('POST', { price: price.value, date: date.value, note: note.value }));
+      toast('Stima aggiunta');
+      dettaglio(it.id);
+    } catch (err) {
+      toast(err.message, 'errore');
+      btn.disabled = false;
+    }
+  });
+
+  document.querySelectorAll('[data-del-stima]').forEach(btn => btn.addEventListener('click', async () => {
+    const stima = it.estimates.find(s => s.id === Number(btn.dataset.delStima));
+    if (!confirm(`Eliminare la stima di ${euro(stima.price)} del ${dataIt(stima.date)}?`)) return;
+    try {
+      await api(`/api/estimates/${stima.id}`, { method: 'DELETE' });
+      toast('Stima eliminata');
+      dettaglio(it.id);
+    } catch (err) {
+      toast(err.message, 'errore');
+    }
+  }));
+
+  // Nota di una stima già registrata: si modifica sul posto.
+  document.querySelectorAll('[data-nota-stima]').forEach(btn => btn.addEventListener('click', () => {
+    const box = btn.parentElement;
+    const originale = [...box.childNodes];
+    const stima = it.estimates.find(s => s.id === Number(btn.dataset.notaStima));
+    box.innerHTML = `<form class="stima-nota-form">
+      <input name="note" type="text" maxlength="1000" autocomplete="off" aria-label="Nota o link della stima" placeholder="Fonte, asta, https://…" value="${esc(stima.note)}">
+      <button class="btn ghost small" type="button">Annulla</button>
+      <button class="btn primary small" type="submit">Salva</button>
+    </form>`;
+    const form = box.firstElementChild;
+    form.elements.note.focus();
+    form.querySelector('[type="button"]').addEventListener('click', () => box.replaceChildren(...originale));
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api(`/api/estimates/${stima.id}/note`, json('PUT', { note: form.elements.note.value }));
+        toast('Nota della stima salvata');
+        dettaglio(it.id);
+      } catch (err) {
+        toast(err.message, 'errore');
+      }
+    });
+  }));
 
   $('#nota-form').addEventListener('submit', async e => {
     e.preventDefault();
@@ -951,8 +1059,11 @@ async function moduloPezzo(id) {
           <label class="field">Data della stima
             <input name="estimated_on" type="date" value="${est ? est.date : oggi()}">
           </label>
+          ${it ? '' : `<label class="field full">Nota o link della stima
+            <input name="estimated_note" type="text" maxlength="1000" autocomplete="off" placeholder="Facoltativo: fonte, asta, https://…">
+          </label>`}
         </div>
-        <p class="hint">Ogni modifica di prezzo o data viene salvata nello storico delle stime.</p>
+        <p class="hint">Ogni modifica di prezzo o data viene salvata nello storico delle stime.${it ? ' Note e link delle stime si gestiscono dalla scheda del pezzo.' : ''}</p>
       </section>
 
       ${it ? '' : `
@@ -2271,6 +2382,11 @@ async function moduloPacco(id) {
           <label class="field">Spese di spedizione (€)
             <input name="shipping_cost" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${v('shipping_cost')}">
           </label>
+          <label class="switch full">
+            <input type="checkbox" name="shipping_excluded" ${p?.shipping_excluded ? 'checked' : ''}>
+            <span class="track"></span>
+            <span>Non aggiungere spesa al totale</span>
+          </label>
         </div>
         <div class="pacco-totale"><span>Totale pacco</span><strong id="pacco-totale-finale"></strong></div>
         ${spedito ? `
@@ -2473,10 +2589,12 @@ async function moduloPacco(id) {
   elenco.addEventListener('dragend', fineTrascinamento);
   $('#aggiungi-pezzi')?.addEventListener('click', () => sceltaPezzi(() => renderPezziPacco(spedito)));
   for (const f of ['discount', 'shipping_cost']) form.elements[f].addEventListener('input', aggiornaTotalePacco);
+  form.elements.shipping_excluded.addEventListener('change', aggiornaTotalePacco);
   aggiornaTotalePacco();
 
   const dati = () => {
     const d = Object.fromEntries([...form.elements].filter(el => el.name).map(el => [el.name, el.value]));
+    d.shipping_excluded = form.elements.shipping_excluded.checked;
     d.items = paccoPezzi.map(i => ({ item_id: i.id, price: i.price }));
     return d;
   };
@@ -2716,7 +2834,9 @@ function aggiornaTotalePacco() {
   if (el) el.textContent = euro(tot);
   const form = $('#modulo-pacco');
   const fin = $('#pacco-totale-finale');
-  if (fin && form) fin.textContent = euro(Math.round((tot - num(form.elements.discount?.value) + num(form.elements.shipping_cost?.value)) * 100) / 100);
+  if (!fin || !form) return;
+  const spedizione = form.elements.shipping_excluded?.checked ? 0 : num(form.elements.shipping_cost?.value);
+  fin.textContent = euro(Math.round((tot - num(form.elements.discount?.value) + spedizione) * 100) / 100);
 }
 
 // Cambia l'ordine nel modulo: si salva con il pacco.
@@ -3775,7 +3895,7 @@ function pacchiHtml(pacchi, pannello, stat) {
   const tempi = (da, a) => spediti.filter(p => p[da] && p[a] && p[a] >= p[da]).map(p => giorniTra(p[da], p[a]));
   const preparazione = tempi('created_on', 'shipped_on'), consegna = tempi('shipped_on', 'received_on');
   const daIncassare = spediti.filter(p => p.remaining > 0);
-  const scontati = spediti.filter(p => p.discount), addebitati = spediti.filter(p => p.shipping_cost);
+  const scontati = spediti.filter(p => p.discount), addebitati = spediti.filter(p => p.shipping_cost && !p.shipping_excluded);
   const rettifiche = spediti.flatMap(p => p.items).filter(i => i.original_price != null);
   const diffRettifiche = somma(rettifiche, i => (i.price ?? 0) - i.original_price);
   const inMedia = (t, uno, molti) => (t.length ? `in media, su ${plur(t.length, uno, molti)}` : 'servono le date');

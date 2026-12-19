@@ -155,7 +155,8 @@ CREATE TABLE IF NOT EXISTS estimates (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     price   REAL NOT NULL,
-    date    TEXT NOT NULL
+    date    TEXT NOT NULL,
+    note    TEXT                       -- nota o link (facoltativi)
 );
 CREATE TABLE IF NOT EXISTS photos (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,6 +187,7 @@ CREATE TABLE IF NOT EXISTS packages (
     notes          TEXT,
     discount       REAL,              -- sconto assoluto in euro sul totale dei pezzi
     shipping_cost  REAL,              -- spese di spedizione forfettarie addebitate
+    shipping_excluded INTEGER NOT NULL DEFAULT 0,  -- 1 = le spese di spedizione non si sommano al totale
     position       INTEGER            -- ordine scelto a mano; NULL = non ancora ordinato (sta in cima)
 );
 CREATE TABLE IF NOT EXISTS package_items (
@@ -239,7 +241,7 @@ CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
 """
 
 
-DEFAULT_BRAND = ""  # brand proposto per i pezzi nuovi
+DEFAULT_BRAND = "Thun"  # brand proposto per i pezzi nuovi
 
 
 def init_db() -> None:
@@ -262,6 +264,9 @@ def init_db() -> None:
         ucols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
         if "session_version" not in ucols:
             conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
+        # Migrazione: nota o link della stima.
+        if "note" not in {r[1] for r in conn.execute("PRAGMA table_info(estimates)")}:
+            conn.execute("ALTER TABLE estimates ADD COLUMN note TEXT")
         # Migrazione: stato del pacco, date di ricezione/controllo, rettifiche di prezzo.
         pcols = {r[1] for r in conn.execute("PRAGMA table_info(packages)")}
         if "status" not in pcols:
@@ -273,6 +278,8 @@ def init_db() -> None:
         for col in ("discount", "shipping_cost"):
             if col not in pcols:
                 conn.execute(f"ALTER TABLE packages ADD COLUMN {col} REAL")
+        if "shipping_excluded" not in pcols:
+            conn.execute("ALTER TABLE packages ADD COLUMN shipping_excluded INTEGER NOT NULL DEFAULT 0")
         if "position" not in pcols:
             conn.execute("ALTER TABLE packages ADD COLUMN position INTEGER")
         picols = {r[1] for r in conn.execute("PRAGMA table_info(package_items)")}
@@ -641,7 +648,7 @@ def _is_reserved(pacco) -> bool:
 def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     iid = row["id"]
     estimates = [dict(r) for r in db.execute(
-        "SELECT id, price, date FROM estimates WHERE item_id = ? ORDER BY date, id", (iid,))]
+        "SELECT id, price, date, note FROM estimates WHERE item_id = ? ORDER BY date, id", (iid,))]
     photos = [{"id": r["id"], "url": f"/uploads/{r['filename']}"} for r in db.execute(
         "SELECT id, filename FROM photos WHERE item_id = ? ORDER BY position, id", (iid,))]
     sold = bool(row["sold"])
@@ -754,6 +761,13 @@ def _sale_values(db: sqlite3.Connection, item_id: int | None, form) -> tuple:
             _date(form.get("sale_date")) or date.today().isoformat(), _text(form.get("buyer")))
 
 
+def _estimate_note(v) -> str | None:
+    nota = _text(v)
+    if nota and len(nota) > MAX_ESTIMATE_NOTE:
+        abort(400, description=f"La nota della stima è troppo lunga (massimo {MAX_ESTIMATE_NOTE} caratteri).")
+    return nota
+
+
 def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
     form = request.form
     name = _text(form.get("name"))
@@ -803,7 +817,7 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
                                 height_cm=?, width_cm=?, depth_cm=?, weight_g=?
                WHERE id=?""", (*values, item_id))
 
-    # Brand: senza il campo nella richiesta, un pezzo nuovo è  e uno esistente resta com'è.
+    # Brand: senza il campo nella richiesta, un pezzo nuovo prende DEFAULT_BRAND e uno esistente resta com'è.
     if "brand" in form:
         db.execute("UPDATE items SET brand = ? WHERE id = ?", (_text(form.get("brand")), item_id))
     elif is_new:
@@ -817,8 +831,8 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
             "SELECT price, date FROM estimates WHERE item_id = ? ORDER BY date DESC, id DESC LIMIT 1",
             (item_id,)).fetchone()
         if last is None or last["price"] != est_price or last["date"] != est_date:
-            db.execute("INSERT INTO estimates (item_id, price, date) VALUES (?, ?, ?)",
-                       (item_id, est_price, est_date))
+            db.execute("INSERT INTO estimates (item_id, price, date, note) VALUES (?, ?, ?, ?)",
+                       (item_id, est_price, est_date, _estimate_note(form.get("estimated_note"))))
 
     # Etichette: solo se il modulo le gestisce (la vista tabella non le invia e le lascia com'erano).
     if "tags_present" in form:
@@ -930,6 +944,8 @@ def _copies(db: sqlite3.Connection, row: sqlite3.Row) -> list[dict]:
             "colour": other["colour"],
             "collection": other["collection"],
             "sold": bool(other["sold"]),
+            "sale_price": other["sale_price"] if other["sold"] else None,
+            "sale_date": other["sale_date"] if other["sold"] else None,
             "reserved": not other["sold"] and db.execute(
                 """SELECT 1 FROM package_items pi JOIN packages p ON p.id = pi.package_id
                    WHERE pi.item_id = ? AND p.shipped_on IS NULL""", (other["id"],)).fetchone() is not None,
@@ -1018,6 +1034,51 @@ def delete_item(item_id: int):
     for filename in files:
         _delete_file(filename)
     return "", 204
+
+
+@app.post("/api/items/<int:item_id>/estimates")
+@login_required
+def add_estimate(item_id: int):
+    db = get_db()
+    _fetch_row(db, item_id)
+    data = request.get_json(silent=True) or {}
+    price = _money(data.get("price"))
+    if price is None:
+        abort(400, description="Inserisci il valore stimato.")
+    db.execute("INSERT INTO estimates (item_id, price, date, note) VALUES (?, ?, ?, ?)",
+               (item_id, price, _date(data.get("date")) or date.today().isoformat(), _estimate_note(data.get("note"))))
+    db.commit()
+    return jsonify(_item_out(db, _fetch_row(db, item_id))), 201
+
+
+@app.put("/api/estimates/<int:estimate_id>/note")
+@login_required
+def update_estimate_note(estimate_id: int):
+    """Cambia la nota (o il link) di una stima già registrata; vuota la toglie."""
+    db = get_db()
+    row = db.execute(
+        """SELECT e.item_id FROM estimates e JOIN items i ON i.id = e.item_id
+           WHERE e.id = ? AND i.user_id = ?""", (estimate_id, g.user["id"])).fetchone()
+    if row is None:
+        abort(404, description="Stima non trovata.")
+    nota = _estimate_note((request.get_json(silent=True) or {}).get("note"))
+    db.execute("UPDATE estimates SET note = ? WHERE id = ?", (nota, estimate_id))
+    db.commit()
+    return jsonify(_item_out(db, _fetch_row(db, row["item_id"])))
+
+
+@app.delete("/api/estimates/<int:estimate_id>")
+@login_required
+def delete_estimate(estimate_id: int):
+    db = get_db()
+    row = db.execute(
+        """SELECT e.item_id FROM estimates e JOIN items i ON i.id = e.item_id
+           WHERE e.id = ? AND i.user_id = ?""", (estimate_id, g.user["id"])).fetchone()
+    if row is None:
+        abort(404, description="Stima non trovata.")
+    db.execute("DELETE FROM estimates WHERE id = ?", (estimate_id,))
+    db.commit()
+    return jsonify(_item_out(db, _fetch_row(db, row["item_id"])))
 
 
 @app.post("/api/items/<int:item_id>/notes")
@@ -1182,6 +1243,7 @@ STATUS_LABELS = {"preparazione": "In preparazione", "preparato": "Preparato", "s
                  "ricevuto": "Ricevuto", "controllato": "Controllato"}
 PAYMENT_KINDS = ("acconto", "saldo")
 MAX_NOTE = 2000
+MAX_ESTIMATE_NOTE = 1000  # nota o link di una stima
 
 
 def _fetch_package(db: sqlite3.Connection, pid: int) -> sqlite3.Row:
@@ -1212,7 +1274,9 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     out["shipped"] = row["shipped_on"] is not None
     out["items"] = items
     out["items_total"] = round(sum(i["price"] or 0 for i in items), 2)
-    out["total"] = round(out["items_total"] - (row["discount"] or 0) + (row["shipping_cost"] or 0), 2)
+    out["shipping_excluded"] = bool(row["shipping_excluded"])
+    spedizione = 0 if out["shipping_excluded"] else row["shipping_cost"] or 0
+    out["total"] = round(out["items_total"] - (row["discount"] or 0) + spedizione, 2)
     out["payments"] = [dict(r) for r in db.execute(
         "SELECT id, date, amount, kind, note FROM package_payments WHERE package_id = ? ORDER BY date, id",
         (row["id"],))]
@@ -1315,6 +1379,8 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     values["email"] = email
     values.update({k: _number(data.get(k), etichetta) for k, etichetta in PACKAGE_NUM})
     values.update({k: _money(data.get(k)) for k in PACKAGE_MONEY})
+    if "shipping_excluded" in data:  # la vista tabella non lo invia: resta com'era
+        values["shipping_excluded"] = int(_bool(data["shipping_excluded"]))
     created_on = _date(data.get("created_on"))
     row = _fetch_package(db, pid) if pid is not None else None
     shipped = row is not None and row["shipped_on"] is not None
@@ -1708,8 +1774,8 @@ def backup_download():
             item["id"] = row["id"]  # serve a collegare i pacchi ai pezzi al ripristino
             item["sold"] = bool(row["sold"])
             item["has_box"] = bool(row["has_box"])
-            item["stime"] = [{"price": e["price"], "date": e["date"]} for e in db.execute(
-                "SELECT price, date FROM estimates WHERE item_id = ? ORDER BY date, id", (row["id"],))]
+            item["stime"] = [{"price": e["price"], "date": e["date"], "note": e["note"]} for e in db.execute(
+                "SELECT price, date, note FROM estimates WHERE item_id = ? ORDER BY date, id", (row["id"],))]
             item["note"] = [{"text": n["text"], "created_at": n["created_at"]} for n in db.execute(
                 "SELECT text, created_at FROM notes WHERE item_id = ? ORDER BY id", (row["id"],))]
             foto = []
@@ -1726,6 +1792,7 @@ def backup_download():
         for r in db.execute("SELECT * FROM packages WHERE user_id = ? ORDER BY id", (g.user["id"],)):
             pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on", "position",
                                        *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
+            pacco["shipping_excluded"] = bool(r["shipping_excluded"])
             pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"], "original_price": v["original_price"]}
                               for v in db.execute("""SELECT item_id, price, original_price FROM package_items
                                                      WHERE package_id = ? ORDER BY position""", (r["id"],))]
@@ -1877,8 +1944,10 @@ def backup_restore():
                 for e in p.get("stime") or []:
                     price = _money(e.get("price")) if isinstance(e, dict) else None
                     if price is not None:
-                        db.execute("INSERT INTO estimates (item_id, price, date) VALUES (?, ?, ?)",
-                                   (item_id, price, _date(e.get("date")) or date.today().isoformat()))
+                        nota = _text(e.get("note"))
+                        db.execute("INSERT INTO estimates (item_id, price, date, note) VALUES (?, ?, ?, ?)",
+                                   (item_id, price, _date(e.get("date")) or date.today().isoformat(),
+                                    nota[:MAX_ESTIMATE_NOTE] if nota else None))
                 for n in p.get("note") or []:
                     text = _text(n.get("text")) if isinstance(n, dict) else None
                     if text:
@@ -1935,6 +2004,7 @@ def backup_restore():
                 campi = {k: _text(pk.get(k)) for k in PACKAGE_TEXT}
                 campi.update({k: _number(pk.get(k), e) for k, e in PACKAGE_NUM})
                 campi.update({k: _money(pk.get(k)) for k in PACKAGE_MONEY})
+                campi["shipping_excluded"] = int(_bool(pk.get("shipping_excluded")))
                 db.execute(f"UPDATE packages SET {', '.join(f'{k} = ?' for k in campi)} WHERE id = ?",
                            (*campi.values(), pid))
                 tr = pk.get("tracciamento")
