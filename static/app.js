@@ -150,7 +150,7 @@ async function route() {
   // Le viste elenco (schede, tabella, riepilogo) sono la destinazione di "Indietro".
   if (!a || a === 'pezzi' || (a === 'tabella' && b !== 'pacchi') || a === 'riepilogo') state.ultimaLista = location.hash || '#/pezzi/collezione';
 
-  const navKey = (a === 'pacchi' || a === 'pacco' || a === 'stampa' || a === 'pagamenti' || (a === 'tabella' && b === 'pacchi')) ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
+  const navKey = (a === 'pacchi' || a === 'pacco' || (a === 'stampa' && b !== 'pezzo') || a === 'pagamenti' || (a === 'tabella' && b === 'pacchi')) ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
   document.querySelectorAll('.nav a').forEach(el => el.classList.toggle('on', el.dataset.r === navKey));
 
   try {
@@ -158,7 +158,14 @@ async function route() {
     if (a === 'riepilogo') return await riepilogo();
     if (a === 'pacchi') return await listaPacchi();
     if (a === 'pagamenti') return await pagamentiPerDestinatario();
+    // Indirizzi con l'UUID (#/pezzo/…, #/pacco/…): si passa a quello con il numero.
+    if ((a === 'pezzo' || a === 'pacco') && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(b)) {
+      const { tipo, id } = await api(`/api/uuid/${b}`);
+      return location.replace(`#/${tipo}/${id}`);
+    }
     if (a === 'pacco' && b) return await moduloPacco(b.startsWith('nuovo') ? null : b);
+    if (a === 'cerca') return paginaCerca();
+    if (a === 'stampa' && b === 'pezzo' && c) return await paginaStampa(c, true);
     if (a === 'stampa' && b) return await paginaStampa(b);
     if (a === 'tabella' && b === 'pacchi') return await tabellaPacchi();
     if (a === 'tabella') return await tabella(b === 'archivio' ? 'archive' : 'collection');
@@ -187,6 +194,7 @@ async function lista(filtro, divisione) {
         <h1>${titolo}</h1>
       </div>
       <div class="head-side">
+        <a class="btn soft small" href="#/cerca">🔍 Cerca</a>
         <a class="btn soft small solo-pc" href="#/tabella/${filtro === 'archive' ? 'archivio' : 'collezione'}">Vista tabella</a>
         <p id="conteggio" class="muted small"></p>
       </div>
@@ -713,6 +721,7 @@ async function dettaglio(id) {
         </div>
         <p class="loc-line">📍 ${it.location ? `Posizione: <strong>${esc(it.location)}</strong>` : 'Posizione non indicata'}</p>
         <p class="loc-line">📏 ${misureTesto(it) || 'Misure e peso non indicati'}</p>
+        ${it.uuid ? `<p class="uuid">UUID ${esc(it.uuid)}</p>` : ''}
       </section>
       <section class="panel">
         <h2>Acquisto</h2>
@@ -760,6 +769,7 @@ async function dettaglio(id) {
       </section>
       <div class="actions">
         <a class="btn primary" href="#/modifica/${it.id}">Modifica</a>
+        <a class="btn soft" href="#/stampa/pezzo/${it.id}">🏷️ Stampa etichetta</a>
         ${!it.sold && !it.package ? '<button class="btn soft" id="aggiungi-a-pacco" type="button">📦 Aggiungi a un pacco</button>' : ''}
         ${it.reserved ? '<button class="btn soft" id="sposta-pacco" type="button">📦 Sposta in un altro pacco</button>' : ''}
         <button class="btn danger" id="elimina" type="button">Elimina</button>
@@ -2340,6 +2350,7 @@ async function moduloPacco(id) {
       <div>
         <p class="eyebrow">${p ? `${p.name ? `Pacco n. ${p.id} · ` : ''}Creato il ${dataIt(p.created_on)}` : 'Nuovo pacco'}</p>
         <h1>${p ? titoloPacco(p) : 'Prepara un pacco'}</h1>
+        ${p?.uuid ? `<p class="uuid">UUID ${esc(p.uuid)}</p>` : ''}
       </div>
       ${p ? `<span class="badge st-${p.status}">${etichettaStato(p)}</span>` : ''}
     </header>
@@ -2475,18 +2486,16 @@ async function moduloPacco(id) {
 
       ${p ? `
       <section class="panel">
-        <h2>Scarica la nota in PDF</h2>
+        <h2>Documenti associati</h2>
         <div class="note-pdf">
           <a class="btn soft" id="scarica-nota" href="/api/packages/${p.id}/nota" download title="Foto e prezzi dei pezzi, sconto, spedizione, stato e pagamenti">
-            <span>Completa</span><small>Tutti i prezzi</small></a>
+            <span>📄 Nota completa</span><small>PDF con tutti i prezzi</small></a>
           <a class="btn soft" id="scarica-nota-blocco" href="/api/packages/${p.id}/nota?blocco=1" download title="Senza i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale a blocco">
-            <span>A blocco</span><small>Solo il totale</small></a>
+            <span>📄 Nota a blocco</span><small>PDF con solo il totale</small></a>
+          <a class="btn soft" href="#/stampa/${p.id}" title="Contenuto, singoli pezzi e destinatario, per stampanti termiche anche via Bluetooth">
+            <span>🏷️ Stampa etichette</span><small>Stampante termica</small></a>
         </div>
-      </section>
-      <section class="panel">
-        <h2>Etichette</h2>
-        <a class="btn soft" href="#/stampa/${p.id}">🏷️ Stampa etichette</a>
-        <p class="hint">Per stampanti termiche, anche via Bluetooth. Salva prima le modifiche al pacco.</p>
+        <p class="hint">Salva prima le modifiche al pacco: i documenti usano i dati salvati.</p>
       </section>` : ''}
 
       <div class="form-bar">

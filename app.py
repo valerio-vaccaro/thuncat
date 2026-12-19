@@ -244,6 +244,21 @@ CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
 DEFAULT_BRAND = "Thun"  # brand proposto per i pezzi nuovi
 
 
+def _new_uuid() -> str:
+    return str(uuid.uuid4())
+
+
+def _restored_uuid(db: sqlite3.Connection, tabella: str, v) -> str:
+    """UUID dal backup, se è valido e libero; altrimenti uno nuovo (es. ripristino accanto agli originali)."""
+    try:
+        u = str(uuid.UUID(v)) if isinstance(v, str) else None
+    except ValueError:
+        u = None
+    if u is None or db.execute(f"SELECT 1 FROM {tabella} WHERE uuid = ?", (u,)).fetchone():
+        return _new_uuid()
+    return u
+
+
 def init_db() -> None:
     with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.executescript(SCHEMA)
@@ -260,6 +275,13 @@ def init_db() -> None:
             conn.execute("ALTER TABLE items ADD COLUMN brand TEXT")
             conn.execute("UPDATE items SET brand = ?", (DEFAULT_BRAND,))
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_user ON items(user_id)")
+        # UUID di pezzi e pacchi: identificativo stabile, accanto all'id numerico. Migrazione: si assegna a chi non l'ha.
+        for tabella in ("items", "packages"):
+            if "uuid" not in {r[1] for r in conn.execute(f"PRAGMA table_info({tabella})")}:
+                conn.execute(f"ALTER TABLE {tabella} ADD COLUMN uuid TEXT")
+            conn.executemany(f"UPDATE {tabella} SET uuid = ? WHERE id = ?",
+                             [(_new_uuid(), r[0]) for r in conn.execute(f"SELECT id FROM {tabella} WHERE uuid IS NULL").fetchall()])
+            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{tabella}_uuid ON {tabella}(uuid)")
         # Migrazione: versione di sessione per revocare i cookie (cambio password, disabilita).
         ucols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
         if "session_version" not in ucols:
@@ -659,6 +681,7 @@ def _item_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
            JOIN packages p ON p.id = pi.package_id WHERE pi.item_id = ?""", (iid,)).fetchone()
     return {
         "id": iid,
+        "uuid": row["uuid"],
         "name": row["name"],
         "brand": row["brand"],
         "colour": row["colour"],
@@ -804,8 +827,8 @@ def _save_item(db: sqlite3.Connection, item_id: int | None) -> dict:
         cur = db.execute(
             """INSERT INTO items (user_id, name, colour, collection, acquired_on, acquisition_price, seller,
                                   sold, sale_price, sale_date, buyer, condition, has_box, location,
-                                  height_cm, width_cm, depth_cm, weight_g)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (g.user["id"], *values))
+                                  height_cm, width_cm, depth_cm, weight_g, uuid)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (g.user["id"], *values, _new_uuid()))
         item_id = cur.lastrowid
         if nota:
             db.execute("INSERT INTO notes (item_id, text) VALUES (?, ?)", (item_id, nota))
@@ -1011,6 +1034,17 @@ def get_item(item_id: int):
     item = _item_out(db, row)
     item["copies"] = _copies(db, row)
     return jsonify(item)
+
+
+@app.get("/api/uuid/<uuid:u>")
+@login_required
+def find_uuid(u: uuid.UUID):
+    """Da un UUID al pezzo o al pacco dell'utente: serve ad aprirne la pagina."""
+    for tabella, tipo in (("items", "pezzo"), ("packages", "pacco")):
+        row = get_db().execute(f"SELECT id FROM {tabella} WHERE uuid = ? AND user_id = ?", (str(u), g.user["id"])).fetchone()
+        if row:
+            return jsonify(tipo=tipo, id=row["id"])
+    abort(404, description="Nessun pezzo o pacco con questo UUID.")
 
 
 @app.put("/api/items/<int:item_id>")
@@ -1264,12 +1298,12 @@ def _package_out(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
         stima = db.execute("SELECT price FROM estimates WHERE item_id = ? ORDER BY date DESC, id DESC LIMIT 1",
                            (r["id"],)).fetchone()
         items.append({
-            "id": r["id"], "name": r["name"], "brand": r["brand"], "colour": r["colour"],
+            "id": r["id"], "uuid": r["uuid"], "name": r["name"], "brand": r["brand"], "colour": r["colour"],
             "collection": r["collection"], "price": r["pkg_price"], "original_price": r["pkg_original"],
             "estimate": stima["price"] if stima else None,
             "photo": f"/uploads/{foto['filename']}" if foto else None,
         })
-    out = {k: row[k] for k in ("id", "created_on", "shipped_on", "received_on", "checked_on", "status", "position",
+    out = {k: row[k] for k in ("id", "uuid", "created_on", "shipped_on", "received_on", "checked_on", "status", "position",
                                *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
     out["shipped"] = row["shipped_on"] is not None
     out["items"] = items
@@ -1386,8 +1420,8 @@ def _save_package(db: sqlite3.Connection, pid: int | None) -> int:
     shipped = row is not None and row["shipped_on"] is not None
 
     if pid is None:
-        cur = db.execute("INSERT INTO packages (user_id, created_on) VALUES (?, COALESCE(?, date('now', 'localtime')))",
-                         (g.user["id"], created_on))
+        cur = db.execute("INSERT INTO packages (user_id, created_on, uuid) VALUES (?, COALESCE(?, date('now', 'localtime')), ?)",
+                         (g.user["id"], created_on, _new_uuid()))
         pid = cur.lastrowid
     elif created_on:
         db.execute("UPDATE packages SET created_on = ? WHERE id = ?", (created_on, pid))
@@ -1533,8 +1567,8 @@ def move_package_item(pid: int, item_id: int):
     data = request.get_json(silent=True)
     dest = data.get("to") if isinstance(data, dict) else None
     if dest == "nuovo":
-        dest = db.execute("INSERT INTO packages (user_id, created_on) VALUES (?, date('now', 'localtime'))",
-                          (g.user["id"],)).lastrowid
+        dest = db.execute("INSERT INTO packages (user_id, created_on, uuid) VALUES (?, date('now', 'localtime'), ?)",
+                          (g.user["id"], _new_uuid())).lastrowid
     elif not isinstance(dest, int):
         abort(400, description="Pacco di destinazione non valido.")
     elif dest == pid:
@@ -1771,6 +1805,7 @@ def backup_download():
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for row in _user_items(db):
             item = {f: row[f] for f in BACKUP_FIELDS}
+            item["uuid"] = row["uuid"]
             item["id"] = row["id"]  # serve a collegare i pacchi ai pezzi al ripristino
             item["sold"] = bool(row["sold"])
             item["has_box"] = bool(row["has_box"])
@@ -1793,6 +1828,7 @@ def backup_download():
             pacco = {k: r[k] for k in ("created_on", "shipped_on", "status", "received_on", "checked_on", "position",
                                        *PACKAGE_TEXT, *(n for n, _ in PACKAGE_NUM), *PACKAGE_MONEY)}
             pacco["shipping_excluded"] = bool(r["shipping_excluded"])
+            pacco["uuid"] = r["uuid"]
             pacco["pezzi"] = [{"id": v["item_id"], "price": v["price"], "original_price": v["original_price"]}
                               for v in db.execute("""SELECT item_id, price, original_price FROM package_items
                                                      WHERE package_id = ? ORDER BY position""", (r["id"],))]
@@ -1921,9 +1957,9 @@ def backup_restore():
                 cur = db.execute(
                     """INSERT INTO items (user_id, name, colour, collection, acquired_on, acquisition_price, seller,
                                           sold, sale_price, sale_date, buyer, condition, has_box, location,
-                                          height_cm, width_cm, depth_cm, weight_g, created_at)
+                                          height_cm, width_cm, depth_cm, weight_g, created_at, uuid)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                               COALESCE(?, datetime('now', 'localtime')))""",
+                               COALESCE(?, datetime('now', 'localtime')), ?)""",
                     (g.user["id"], nome, _text(p.get("colour")), _text(p.get("collection")),
                      _date(p.get("acquired_on")), _money(p.get("acquisition_price")), _text(p.get("seller")),
                      int(sold),
@@ -1933,7 +1969,7 @@ def backup_restore():
                      condition, int(bool(p.get("has_box"))), _text(p.get("location")),
                      _number(p.get("height_cm"), "Altezza"), _number(p.get("width_cm"), "Larghezza"),
                      _number(p.get("depth_cm"), "Profondità"), _number(p.get("weight_g"), "Peso"),
-                     _text(p.get("created_at"))))
+                     _text(p.get("created_at")), _restored_uuid(db, "items", p.get("uuid"))))
                 item_id = cur.lastrowid
                 if p.get("id") is not None:
                     nuovi_id[p["id"]] = item_id
@@ -1979,12 +2015,13 @@ def backup_restore():
                     stato = "preparazione"
                 indice = PACKAGE_STATUSES.index(stato)
                 cur = db.execute(
-                    """INSERT INTO packages (user_id, created_on, shipped_on, status, received_on, checked_on, position)
-                       VALUES (?, COALESCE(?, date('now', 'localtime')), ?, ?, ?, ?, ?)""",
+                    """INSERT INTO packages (user_id, created_on, shipped_on, status, received_on, checked_on, position, uuid)
+                       VALUES (?, COALESCE(?, date('now', 'localtime')), ?, ?, ?, ?, ?, ?)""",
                     (g.user["id"], _date(pk.get("created_on")), shipped_on, stato,
                      _date(pk.get("received_on")) if indice >= 3 else None,
                      _date(pk.get("checked_on")) if indice >= 4 else None,
-                     pk["position"] if isinstance(pk.get("position"), int) else None))
+                     pk["position"] if isinstance(pk.get("position"), int) else None,
+                     _restored_uuid(db, "packages", pk.get("uuid"))))
                 pid = cur.lastrowid
                 for pay in pk.get("pagamenti") or []:
                     if not isinstance(pay, dict) or pay.get("kind") not in PAYMENT_KINDS:

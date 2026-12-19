@@ -1,12 +1,12 @@
 'use strict';
-/* Stampa delle etichette di un pacco su stampante termica: Bluetooth (BLE) o porta seriale, dalla pagina.
+/* Stampa delle etichette di un pacco o di un singolo pezzo su stampante termica: Bluetooth (BLE) o porta seriale, dalla pagina.
    L'etichetta è disegnata su un canvas alla risoluzione della stampante (di solito 203 dpi = 8 punti per mm) e inviata
    come immagine: così caratteri accentati e simbolo dell'euro non dipendono dalla stampante. */
 
 const PUNTI_MM = 8;
 const SOFTWARE = 'thuncat';  // come nella nota in PDF
 const CHIAVE_STAMPA = 'catalogo-stampa';
-const STAMPA_BASE = { tipo: 'contenuto', linguaggio: 'escpos', larghezza: 48, altezza: '', spazio: 2, copie: 1, contrasto: 3, destinatario: false, prezzi: false };
+const STAMPA_BASE = { tipo: 'contenuto', linguaggio: 'escpos', larghezza: 48, altezza: '', spazio: 2, copie: 1, contrasto: 3, qr: true, qrDim: 100, indirizzo: true, locker: true, destinatario: false, prezzi: false, valore: false };
 // Servizi BLE usati dalle stampanti termiche più comuni: il browser dà accesso solo a quelli dichiarati qui.
 const SERVIZI_STAMPA = [
   '000018f0-0000-1000-8000-00805f9b34fb', '0000ff00-0000-1000-8000-00805f9b34fb', '0000ffe0-0000-1000-8000-00805f9b34fb',
@@ -54,81 +54,164 @@ function salvaOpzioniStampa(o) {
   document.cookie = `${CHIAVE_STAMPA}=${encodeURIComponent(JSON.stringify(o))}; path=/; max-age=31536000; SameSite=Lax${location.protocol === 'https:' ? '; Secure' : ''}`;
 }
 
+/* ---------- codice QR ---------- */
+// QR versione 3, correzione M (29 × 29 moduli, fino a 42 byte): basta per un UUID. Restituisce una matrice di 0 e 1.
+function matriceQr(testo) {
+  const N = 29, DATI = 44, CORR = 26;
+  const byte = new TextEncoder().encode(testo);
+  if (byte.length > 42) throw new Error('Testo troppo lungo per il codice QR.');
+  // Dati: modo byte (0100), lunghezza, contenuto, chiusura e riempimento.
+  let bit = '0100' + byte.length.toString(2).padStart(8, '0') + [...byte].map(b => b.toString(2).padStart(8, '0')).join('');
+  bit += '0'.repeat(Math.min(4, DATI * 8 - bit.length));
+  bit += '0'.repeat((8 - bit.length % 8) % 8);
+  const parole = bit.match(/.{8}/g).map(b => parseInt(b, 2));
+  for (let k = 0; parole.length < DATI; k++) parole.push(k % 2 ? 0x11 : 0xec);
+  // Correzione d'errore Reed-Solomon su GF(256), polinomio 0x11d.
+  const per = (a, b) => { let x = 0; for (; b; b >>= 1) { if (b & 1) x ^= a; a = a & 128 ? (a << 1) ^ 0x11d : a << 1; } return x; };
+  let gen = [1];
+  for (let k = 0, radice = 1; k < CORR; k++, radice = per(radice, 2)) {
+    gen = [...gen, 0].map((c, i) => c ^ (i ? per(gen[i - 1], radice) : 0));
+  }
+  const resto = [...parole, ...Array(CORR).fill(0)];
+  for (let i = 0; i < DATI; i++) { const c = resto[i]; if (c) gen.forEach((g, k) => { resto[i + k] ^= per(g, c); }); }
+  const flusso = [...parole, ...resto.slice(DATI)].map(b => b.toString(2).padStart(8, '0')).join('');
+
+  // Parti fisse: riquadri d'angolo, allineamento, righe di sincronia.
+  const m = Array.from({ length: N }, () => Array(N).fill(0)), fisso = m.map(r => [...r]);
+  const metti = (y, x, v) => { if (y >= 0 && x >= 0 && y < N && x < N) { m[y][x] = v ? 1 : 0; fisso[y][x] = 1; } };
+  for (let i = 0; i < N; i++) { metti(6, i, i % 2 === 0); metti(i, 6, i % 2 === 0); }
+  for (const [cy, cx] of [[3, 3], [3, N - 4], [N - 4, 3]]) {
+    for (let y = -4; y <= 4; y++) for (let x = -4; x <= 4; x++) { const d = Math.max(Math.abs(y), Math.abs(x)); metti(cy + y, cx + x, d !== 2 && d !== 4); }
+  }
+  for (let y = -2; y <= 2; y++) for (let x = -2; x <= 2; x++) metti(22 + y, 22 + x, Math.max(Math.abs(y), Math.abs(x)) !== 1);
+  // Formato: livello M (00) e maschera, con codice BCH; due copie.
+  const formato = maschera => {
+    let r = maschera << 10;
+    for (let k = 14; k >= 10; k--) if (r >> k & 1) r ^= 0x537 << (k - 10);
+    const f = (maschera << 10 | r) ^ 0x5412;
+    for (let i = 0; i < 15; i++) {
+      const v = f >> i & 1;
+      metti(i < 6 ? i : i < 8 ? i + 1 : N - 15 + i, 8, v);
+      metti(8, i < 8 ? N - 1 - i : i === 8 ? 7 : 14 - i, v);
+    }
+    metti(N - 8, 8, 1);
+  };
+  formato(0);  // riserva le posizioni
+  let k = 0;
+  for (let dx = N - 1, su = true; dx > 0; dx -= 2, su = !su) {
+    if (dx === 6) dx--;
+    for (let i = 0; i < N; i++) for (const x of [dx, dx - 1]) { const y = su ? N - 1 - i : i; if (!fisso[y][x]) m[y][x] = Number(flusso[k++] ?? 0); }
+  }
+  // Maschera: quella con meno zone uniformi.
+  const MASCHERE = [(y, x) => (y + x) % 2, y => y % 2, (y, x) => x % 3, (y, x) => (y + x) % 3, (y, x) => ((y >> 1) + Math.floor(x / 3)) % 2,
+    (y, x) => y * x % 2 + y * x % 3, (y, x) => (y * x % 2 + y * x % 3) % 2, (y, x) => ((y + x) % 2 + y * x % 3) % 2];
+  const inverti = f => { for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (!fisso[y][x] && f(y, x) === 0) m[y][x] ^= 1; };
+  const peso = () => {
+    let t = 0;
+    for (let a = 0; a < N; a++) for (const v of [b => m[a][b], b => m[b][a]]) {
+      for (let b = 1, n = 1; b <= N; b++) { if (b < N && v(b) === v(b - 1)) n++; else { if (n >= 5) t += n - 2; n = 1; } }
+    }
+    for (let y = 1; y < N; y++) for (let x = 1; x < N; x++) if (m[y][x] === m[y - 1][x] && m[y][x] === m[y][x - 1] && m[y][x] === m[y - 1][x - 1]) t += 3;
+    return t;
+  };
+  const pesi = MASCHERE.map((f, i) => { inverti(f); formato(i); const p = peso(); inverti(f); return p; });
+  const scelta = pesi.indexOf(Math.min(...pesi));
+  inverti(MASCHERE[scelta]); formato(scelta);
+  return m;
+}
+
 /* ---------- disegno ---------- */
-// Blocchi dell'etichetta: { testo, px, peso, destra, linea, banda, centro, dopo, unito }.
-// `banda` evidenzia le cose più importanti: scritta bianca su fondo nero.
+// Blocchi dell'etichetta: { qr, modulo, lato } (con `lato` il testo fino a { fineLato } sta alla sua sinistra) oppure { testo, px, peso, destra, linea, centro, intero, dopo, unito }.
 function blocchiPacco(p, o) {
   const adesso = new Date().toLocaleString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   const b = [
-    { testo: `Stampato il ${adesso.replace(', ', ' alle ')}`, px: 18, dopo: 0 },
-    { testo: `${SOFTWARE}${o.versione ? ` versione ${o.versione}` : ''}`, px: 18, dopo: 6 },
+    { testo: `Stampato il ${adesso.replace(', ', ' alle ')}`, px: 20, dopo: 0 },
+    { testo: `${SOFTWARE}${o.versione ? ` versione ${o.versione}` : ''}`, px: 20, dopo: 6 },
     { linea: true },
-    { testo: p.name || `Pacco n. ${p.id}`, px: 34, peso: 700, banda: true, dopo: 6 },
+    { testo: p.name || `Pacco n. ${p.id}`, px: 46, peso: 700, dopo: 6 },
   ];
-  b.push({ testo: [p.name ? `Pacco n. ${p.id}` : '', plur(p.items.length, 'pezzo', 'pezzi'), dataIt(p.shipped_on || p.created_on)].filter(Boolean).join(' · '), px: 20, dopo: 8 });
+  b.push({ testo: [p.name ? `Pacco n. ${p.id}` : '', plur(p.items.length, 'pezzo', 'pezzi'), dataIt(p.shipped_on || p.created_on)].filter(Boolean).join(' · '), px: 24, dopo: 4 });
+  b.push(p.uuid && o.qr ? { qr: p.uuid } : { testo: p.uuid, px: 18, dopo: 8 });  // l'UUID in chiaro solo senza codice QR
   if (o.destinatario) {
-    const righe = [p.recipient_name && { testo: p.recipient_name, px: 28, peso: 700 },
-      ...[p.address, p.locker && `Locker: ${p.locker}`, p.phone && `Tel. ${p.phone}`].filter(Boolean).map(testo => ({ testo, px: 24 }))].filter(Boolean);
+    const righe = [p.recipient_name && { testo: p.recipient_name, px: 36, peso: 700 },
+      ...[p.address, p.locker && `Locker: ${p.locker}`, p.phone && `Tel. ${p.phone}`].filter(Boolean).map(testo => ({ testo, px: 28 }))].filter(Boolean);
     if (righe.length) b.push({ linea: true }, ...righe);
   }
   b.push({ linea: true });
   p.items.forEach((i, n) => {
-    b.push({ testo: `${n + 1}. ${i.name}`, px: 26, peso: 700, destra: o.prezzi && i.price != null ? euro(i.price) : '', dopo: 0, unito: true });
-    b.push({ testo: [i.brand, i.collection, i.colour].filter(Boolean).join(' · '), px: 20, dopo: 8 });
+    b.push({ testo: `${n + 1}. ${i.name}`, px: 32, peso: 700, destra: o.prezzi && i.price != null ? euro(i.price) : '', dopo: 0, unito: true });
+    b.push({ testo: [i.brand, i.collection, i.colour].filter(Boolean).join(' · '), px: 24, dopo: 10 });
   });
   if (o.prezzi) {
     // Come nella nota in PDF: sconto e spedizione solo se entrano nel totale, così i conti tornano.
     const spedizione = p.shipping_excluded ? 0 : p.shipping_cost;
     b.push({ linea: true });
-    if (p.discount || spedizione) b.push({ testo: 'Totale pezzi', px: 22, destra: euro(p.items_total) });
-    if (p.discount) b.push({ testo: 'Sconto', px: 22, destra: euro(-p.discount) });
-    if (spedizione) b.push({ testo: 'Spedizione', px: 22, destra: euro(spedizione) });
-    b.push({ testo: 'Totale', px: 32, peso: 700, banda: true, destra: euro(p.total) });
+    if (p.discount || spedizione) b.push({ testo: 'Totale pezzi', px: 28, destra: euro(p.items_total) });
+    if (p.discount) b.push({ testo: 'Sconto', px: 28, destra: euro(-p.discount) });
+    if (spedizione) b.push({ testo: 'Spedizione', px: 28, destra: euro(spedizione) });
+    if (p.discount || spedizione) b.push({ linea: true });
+    b.push({ testo: 'Totale', px: 42, peso: 700, destra: euro(p.total) });
   }
-  return b.filter(x => x.linea || x.testo);
+  return b.filter(x => x.linea || x.qr || x.testo);
 }
-function blocchiPezzo(p, i, n, o) {
+function blocchiPezzo(p, i, n, o, accanto) {
+  // `p.solo`: etichetta di un pezzo stampata dalla sua pagina, senza indicazioni del pacco.
+  const pacco = !p.solo && { testo: p.name || `Pacco n. ${p.id}`, px: 24, destra: `${n + 1}/${p.items.length}` };
+  // Altezza fissa: il codice QR sta a destra del testo, così il pezzo resta su una sola etichetta.
+  // Con `accanto` anche il nome sta a sinistra del codice, che può così usare tutta l'altezza.
+  if (o.qr && i.uuid && Number(o.altezza) > 0) {
+    const nome = { testo: i.name, px: 48, peso: 700, dopo: 2 }, qr = { qr: i.uuid, lato: true };
+    return [
+      ...(accanto ? [qr, nome] : [nome, { linea: true }, qr]),
+      { testo: [i.brand, i.collection].filter(Boolean).join(' · '), px: 28 },
+      { testo: i.colour && `Colore: ${i.colour}`, px: 28 },
+      o.prezzi && i.price != null && { testo: euro(i.price), intero: true, px: 48, peso: 700, dopo: 6 },
+      pacco,
+      { fineLato: true },
+    ].filter(x => x && (x.linea || x.qr || x.fineLato || x.testo));
+  }
   return [
-    { testo: i.name, px: 36, peso: 700, banda: true, dopo: 8 },
-    { testo: [i.brand, i.collection].filter(Boolean).join(' · '), px: 24 },
-    { testo: i.colour && `Colore: ${i.colour}`, px: 24 },
-    o.prezzi && i.price != null && { testo: 'Prezzo', px: 36, peso: 700, banda: true, destra: euro(i.price), dopo: 6 },
+    { testo: i.name, px: 48, peso: 700, dopo: 4 },
     { linea: true },
-    { testo: p.name || `Pacco n. ${p.id}`, px: 20, destra: `${n + 1}/${p.items.length}` },
-  ].filter(x => x && (x.linea || x.testo));
+    { testo: [i.brand, i.collection].filter(Boolean).join(' · '), px: 30 },
+    { testo: i.colour && `Colore: ${i.colour}`, px: 30 },
+    o.prezzi && i.price != null && { testo: euro(i.price), intero: true, px: 56, peso: 700, dopo: 4 },
+    pacco && { linea: true },
+    pacco,
+    o.qr && i.uuid ? { qr: i.uuid } : { testo: i.uuid, px: 18 },
+  ].filter(x => x && (x.linea || x.qr || x.testo));
 }
-function blocchiDestinatario(p) {
+function blocchiDestinatario(p, o) {
   const dati = [
-    { testo: p.recipient_name, px: 44, peso: 700, dopo: 8 },
-    { testo: p.address, px: 34, dopo: 8 },
-    { testo: p.locker && `Locker: ${p.locker}`, px: 30, peso: 700, banda: true, dopo: 8 },
-    { testo: p.phone && `Tel. ${p.phone}`, px: 28 },
-    { testo: p.email, px: 24 },
+    { testo: p.recipient_name, px: 54, peso: 700, dopo: 8 },
+    { testo: o.indirizzo && p.address, px: 42, dopo: 8 },
+    { testo: o.locker && p.locker && `Locker: ${p.locker}`, px: 40, peso: 700, dopo: 8 },
+    { testo: p.phone && `Tel. ${p.phone}`, px: 34 },
+    { testo: p.email, px: 28 },
   ].filter(x => x.testo);
-  return dati.length ? [{ testo: 'DESTINATARIO', px: 32, peso: 700, banda: true, centro: true, dopo: 10 }, ...dati] : [];
+  return dati.length ? [{ testo: 'DESTINATARIO', px: 38, peso: 700, centro: true, dopo: 2 }, { linea: true }, ...dati] : [];
 }
 // I tre modelli: ognuno restituisce i fogli da stampare.
 const MODELLI = {
   contenuto: { nome: 'Contenuto', sub: 'Tutti i pezzi del pacco', fogli: (p, o) => disegnaFogli(blocchiPacco(p, o), o), vuoto: 'Nessun pezzo nel pacco.', ok: p => p.items.length },
-  pezzi: { nome: 'Singoli pezzi', sub: 'Un\'etichetta per pezzo', fogli: (p, o) => p.items.flatMap((i, n) => disegnaAdattato(blocchiPezzo(p, i, n, o), o)), vuoto: 'Nessun pezzo nel pacco.', ok: p => p.items.length },
-  destinatario: { nome: 'Destinatario', sub: 'Nome, indirizzo e recapiti', fogli: (p, o) => disegnaAdattato(blocchiDestinatario(p), o), vuoto: 'Il pacco non ha i dati del destinatario.', ok: p => blocchiDestinatario(p).length },
+  pezzi: { nome: 'Singoli pezzi', sub: 'Un\'etichetta per pezzo', fogli: (p, o) => p.items.flatMap((i, n) => disegnaPezzo(p, i, n, o)), vuoto: 'Nessun pezzo nel pacco.', ok: p => p.items.length },
+  destinatario: { nome: 'Destinatario', sub: 'Nome, indirizzo e recapiti', fogli: (p, o) => disegnaAdattato(blocchiDestinatario(p, o), o), vuoto: 'Nessun dato del destinatario da stampare.', ok: (p, o) => blocchiDestinatario(p, o).length },
 };
 
-const BORDO = 8;  // margine interno delle fasce nere
-const altoRiga = b => Math.ceil(b.px * 1.22) + (b.banda ? 4 : 0);
 const carattere = b => `${b.peso || 500} ${b.px}px Arial, Helvetica, sans-serif`;
 // A capo per parole; una parola più larga della riga viene spezzata.
 function righeTesto(ctx, testo, max) {
   const out = [];
   for (const paragrafo of String(testo).split(/\r?\n/)) {
     let riga = '';
-    for (let parola of paragrafo.split(/\s+/).filter(Boolean)) {
+    for (let parola of paragrafo.split(/[ \t]+/).filter(Boolean)) {
       if (riga && ctx.measureText(`${riga} ${parola}`).width <= max) { riga += ` ${parola}`; continue; }
       if (riga) out.push(riga);
       while (ctx.measureText(parola).width > max && parola.length > 1) {
         let n = parola.length - 1;
         while (n > 1 && ctx.measureText(parola.slice(0, n)).width > max) n--;
         out.push(parola.slice(0, n));
+        out.spezzata = true;
         parola = parola.slice(n);
       }
       riga = parola;
@@ -139,21 +222,45 @@ function righeTesto(ctx, testo, max) {
 }
 
 // Disegna i blocchi su uno o più fogli: con un'altezza fissa il contenuto prosegue sull'etichetta seguente.
-function disegnaFogli(blocchi, o) {
+// Con `prova` non disegna: dice solo se tutto sta su un foglio senza spezzare parole.
+function disegnaFogli(blocchi, o, prova = false) {
   const W = o.larghezza * PUNTI_MM, M = 8;
   const H = Number(o.altezza) > 0 ? Math.round(o.altezza * PUNTI_MM) : 0;
   const ctx = document.createElement('canvas').getContext('2d');
   // Prima la composizione in righe, poi i fogli.
   const righe = [];
-  for (const b of blocchi) {
+  let spezzata = false;
+  let lato = null;  // codice QR a destra: altezza ancora da riempire
+  for (let b of blocchi) {
+    if (b.fineLato) { righe.push({ vuota: true, h: Math.max(0, lato.resto) }); lato = null; continue; }
     if (b.linea) { righe.push({ linea: true, h: 14 }); continue; }
+    if (b.qr) {
+      // Il più grande possibile: tutta la larghezza, o l'altezza rimasta sull'etichetta (se è poca, un'etichetta intera).
+      let modulo = b.modulo;
+      if (!modulo) {
+        modulo = Math.min(QR_MAX, Math.floor((W - 2 * M) / 31));
+        if (H) {
+          const resta = Math.floor((H - 2 * M - righe.reduce((t, r) => t + r.h, 0)) / 35);
+          modulo = Math.max(2, Math.min(modulo, resta >= 6 ? resta : Math.floor((H - 2 * M) / 35)));
+        }
+        modulo = moduloScelto(modulo, o);
+      }
+      righe.push({ qr: prova ? null : matriceQr(b.qr), modulo, lato: b.lato, h: b.lato ? 0 : 35 * modulo, unito: b.lato });
+      if (b.lato) lato = { resto: 31 * modulo, w: W - 32 * modulo };
+      continue;
+    }
     ctx.font = carattere(b);
+    // `intero`: mai a capo, piuttosto più piccolo.
+    while (b.intero && b.px > 16 && ctx.measureText(b.testo).width > (lato ? lato.w : W) - 2 * M) { b = { ...b, px: b.px - 2 }; ctx.font = carattere(b); }
     const spazio = b.destra ? ctx.measureText(b.destra).width + 12 : 0;
-    const testi = righeTesto(ctx, b.testo, W - 2 * M - spazio - (b.banda ? 2 * BORDO : 0));
+    const w = lato ? lato.w : W;
+    const testi = righeTesto(ctx, b.testo, w - 2 * M - spazio);
+    spezzata ||= !!testi.spezzata;
     testi.forEach((t, k) => righe.push({
-      t, b, destra: k === 0 ? b.destra : '', h: altoRiga(b) + (k === testi.length - 1 ? b.dopo ?? 4 : 0),
-      unito: k < testi.length - 1 || !!b.unito,  // non separare il nome dai suoi dettagli
+      t, b, w, destra: k === 0 ? b.destra : '', h: Math.ceil(b.px * 1.22) + (k === testi.length - 1 ? b.dopo ?? 4 : 0),
+      unito: k < testi.length - 1 || !!b.unito || !!lato,  // non separare il nome dai suoi dettagli
     }));
+    if (lato) lato.resto -= righe.slice(-testi.length).reduce((t, r) => t + r.h, 0);
   }
   const fogli = [[]];
   let y = M;
@@ -169,6 +276,7 @@ function disegnaFogli(blocchi, o) {
     }
     k = fine + 1;
   }
+  if (prova) return fogli.length === 1 && !spezzata;
   return fogli.map(f => {
     const c = document.createElement('canvas');
     const alto = H || f.at(-1).y + f.at(-1).h + M, scala = puntiMm(o) / PUNTI_MM;  // composizione a 8 punti per mm
@@ -179,24 +287,56 @@ function disegnaFogli(blocchi, o) {
     x.scale(scala, scala);
     x.fillStyle = '#000'; x.textBaseline = 'top';
     for (const r of f) {
-      if (r.linea) { x.fillRect(M, r.y + 5, W - 2 * M, 2); continue; }
+      if (r.vuota) continue;
+      if (r.linea) { x.fillRect(M, r.y + 5, W - 2 * M, 3); continue; }
+      if (r.qr) {
+        c.qrMm = Math.round(29 * r.modulo / PUNTI_MM);
+        const x0 = r.lato ? W - M - 30 * r.modulo : Math.round((W - 29 * r.modulo) / 2), y0 = r.y + (r.lato ? 1 : 3) * r.modulo;
+        r.qr.forEach((riga, i) => riga.forEach((v, k) => { if (v) x.fillRect(x0 + k * r.modulo, y0 + i * r.modulo, r.modulo, r.modulo); }));
+        continue;
+      }
       x.font = carattere(r.b);
-      // Le righe di una stessa fascia si toccano: un testo su più righe ha un fondo unico.
-      const banda = r.b.banda, dx = banda ? M + BORDO : M, ty = r.y + (banda ? 4 + Math.round(r.b.px * 0.11) : 0);
-      if (banda) { x.fillRect(M, r.y, W - 2 * M, altoRiga(r.b)); x.fillStyle = '#fff'; }
-      x.textAlign = r.b.centro ? 'center' : 'left'; x.fillText(r.t, r.b.centro ? W / 2 : dx, ty);
-      if (r.destra) { x.textAlign = 'right'; x.fillText(r.destra, W - dx, ty); }
-      x.fillStyle = '#000';
+      x.textAlign = r.b.centro ? 'center' : 'left'; x.fillText(r.t, r.b.centro ? r.w / 2 : M, r.y);
+      if (r.destra) { x.textAlign = 'right'; x.fillText(r.destra, r.w - M, r.y); }
     }
     return c;
   });
 }
 
+// Dimensione scelta dall'utente: da 0 (3 punti per modulo, 11 mm) a 100 (il massimo che ci sta).
+function moduloScelto(max, o) {
+  const d = Math.min(100, Math.max(0, Number(o.qrDim ?? 100)));
+  return max <= 3 ? max : Math.round(3 + (max - 3) * (Number.isNaN(d) ? 100 : d) / 100);
+}
+const QR_MAX = 16;  // punti per modulo: un codice di quasi 6 cm
+const ridotti = (blocchi, k, modulo) => blocchi.map(b => (b.linea || b.fineLato ? b : b.qr ? { ...b, modulo: b.lato ? modulo : b.modulo }
+  : { ...b, px: Math.round(b.px * k), dopo: Math.round((b.dopo ?? 4) * k) }));
+// Altezza fissa con codice QR: prima il codice più grande, poi il testo più grande che ci sta (non sotto il 60%).
+function disegnaPezzo(p, i, n, o) {
+  const modi = [false, true].map(accanto => blocchiPezzo(p, i, n, o, accanto));
+  if (modi[0].some(b => b.lato)) {
+    const componi = modulo => {
+      if (o.larghezza * PUNTI_MM - 32 * modulo < 100) return null;  // almeno un centimetro per il testo
+      for (let k = 100; k >= 60; k -= 5) for (const blocchi of modi) {
+        const b = ridotti(blocchi, k / 100, modulo);
+        if (disegnaFogli(b, o, true)) return b;
+      }
+      return null;
+    };
+    for (let max = QR_MAX; max >= 3; max--) {
+      const grande = componi(max);
+      if (!grande) continue;
+      for (let m = moduloScelto(max, o); m < max; m++) { const b = componi(m); if (b) return disegnaFogli(b, o); }
+      return disegnaFogli(grande, o);
+    }
+  }
+  return disegnaAdattato(modi[0], o);
+}
 // Con un'altezza fissa rimpicciolisce il testo finché tutto sta su una sola etichetta (fino a metà, poi prosegue).
 function disegnaAdattato(blocchi, o) {
   let fogli;
   for (let k = 1; k >= 0.5; k -= 0.05) {
-    fogli = disegnaFogli(blocchi.map(b => (b.linea ? b : { ...b, px: Math.round(b.px * k), dopo: Math.round((b.dopo ?? 4) * k) })), o);
+    fogli = disegnaFogli(ridotti(blocchi, k, 3), o);
     if (fogli.length === 1) return fogli;
   }
   return fogli;
@@ -406,8 +546,16 @@ async function inviaStampante(dati, avanzamento, ritmo) {
 }
 
 /* ---------- pagina ---------- */
-async function paginaStampa(id) {
-  const [p, versione] = await Promise.all([api(`/api/packages/${id}`), api('/api/version').then(v => v.version, () => null)]);
+// Un pezzo da solo, nella forma di un pacco con quel solo pezzo. Il prezzo è quello di vendita o la media delle sue stime:
+// mai quello di acquisto né quello del pacco.
+async function pezzoDaStampare(id) {
+  const it = await api(`/api/items/${id}`), stime = it.estimates.map(e => e.price);
+  const price = it.sold ? it.sale.price : stime.length ? stime.reduce((a, b) => a + b, 0) / stime.length : null;
+  return { solo: true, id: it.id, uuid: it.uuid, name: it.name, items: [{ ...it, price }],
+    etichettaPrezzo: it.sold ? 'Mostra il prezzo di vendita' : stime.length > 1 ? 'Mostra la media delle stime' : 'Mostra la stima' };
+}
+async function paginaStampa(id, solo = false) {
+  const [p, versione] = await Promise.all([solo ? pezzoDaStampare(id) : api(`/api/packages/${id}`), api('/api/version').then(v => v.version, () => null)]);
   const o = opzioniStampa();
   if (!MODELLI[o.tipo]) o.tipo = 'contenuto';
   const bt = !!navigator.bluetooth, seriale = !!navigator.serial;
@@ -416,20 +564,24 @@ async function paginaStampa(id) {
   const interruttore = (nome, testo) => `<label class="switch full"><input type="checkbox" name="${nome}" ${o[nome] ? 'checked' : ''}>
     <span class="track"></span><span>${testo}</span></label>`;
   render(`
-    <a class="btn soft small back-btn" href="#/pacco/${p.id}">← Torna al pacco</a>
+    <a class="btn soft small back-btn" href="#/${solo ? 'pezzo' : 'pacco'}/${p.id}">← Torna al ${solo ? 'pezzo' : 'pacco'}</a>
     <header class="page-head"><div>
-      <p class="eyebrow">Stampa etichette</p>
+      <p class="eyebrow">${solo ? 'Stampa etichetta' : 'Stampa etichette'}</p>
       <h1>${esc(p.name) || `Pacco n. ${p.id}`}</h1>
     </div></header>
     <div class="stack">
       <form id="stampa-form" class="panel" novalidate>
         <h2>Etichetta</h2>
-        <div class="stampa-modelli" role="radiogroup" aria-label="Modello di etichetta">${Object.entries(MODELLI).map(([k, m]) => `
+        ${solo ? '' : `<div class="stampa-modelli" role="radiogroup" aria-label="Modello di etichetta">${Object.entries(MODELLI).map(([k, m]) => `
           <label><input type="radio" name="tipo" value="${k}" ${o.tipo === k ? 'checked' : ''}><span><strong>${m.nome}</strong><small>${m.sub}</small></span></label>`).join('')}
-        </div>
+        </div>`}
         <div class="grid-2">
           ${interruttore('destinatario', 'Aggiungi il destinatario')}
+          ${interruttore('qr', 'Aggiungi il codice QR')}
+          ${interruttore('indirizzo', 'Mostra l\'indirizzo')}
+          ${interruttore('locker', 'Mostra il locker o punto di ritiro')}
           ${interruttore('prezzi', 'Mostra i prezzi')}
+          ${interruttore('valore', p.etichettaPrezzo ?? '')}
           <label class="field" id="campo-larghezza">Larghezza di stampa${scelta('larghezza', [[48, '48 mm (rotolo da 58 mm)'], [72, '72 mm (rotolo da 80 mm)'], [40, '40 mm'], [50, '50 mm'], [100, '100 mm']])}</label>
           <label class="field">Altezza etichetta (mm)
             <input name="altezza" type="number" inputmode="numeric" min="15" max="300" step="1" placeholder="vuota = rotolo continuo" value="${esc(o.altezza)}"></label>
@@ -442,6 +594,12 @@ async function paginaStampa(id) {
               <input name="contrasto" type="range" min="1" max="5" step="1" value="${esc(o.contrasto)}" aria-label="Contrasto di stampa">
               <button type="button" class="btn soft small" data-contrasto="1" aria-label="Aumenta il contrasto">+</button>
               <output id="contrasto-valore"></output>
+            </div>
+          </div>
+          <div class="field" id="campo-qr">Dimensione del codice QR
+            <div class="stampa-contrasto">
+              <input name="qrDim" type="range" min="0" max="100" step="5" value="${esc(o.qrDim)}" aria-label="Dimensione del codice QR">
+              <output id="qr-valore"></output>
             </div>
           </div>
           <label class="field" id="campo-spazio">Spazio tra le etichette (mm)
@@ -481,13 +639,21 @@ async function paginaStampa(id) {
     o.altezza = intero(o.altezza, 15, 300, '');
     o.copie = intero(o.copie, 1, 20, 1);
     salvaOpzioniStampa(o);
-    form.elements.destinatario.closest('label').hidden = o.tipo !== 'contenuto';
-    form.elements.prezzi.closest('label').hidden = o.tipo === 'destinatario';
+    const tipo = solo ? 'pezzi' : o.tipo;  // il modello scelto per i pacchi resta quello
+    form.elements.destinatario.closest('label').hidden = tipo !== 'contenuto';
+    form.elements.indirizzo.closest('label').hidden = tipo !== 'destinatario' || !p.address;
+    form.elements.locker.closest('label').hidden = tipo !== 'destinatario' || !p.locker;
+    form.elements.qr.closest('label').hidden = tipo === 'destinatario' || !p.uuid;
+    form.elements.prezzi.closest('label').hidden = solo || tipo === 'destinatario';
+    form.elements.valore.closest('label').hidden = !solo || p.items[0].price == null;
     $('#campo-spazio').hidden = o.linguaggio === 'escpos' || !o.altezza;
     $('#contrasto-valore').textContent = `${o.contrasto}/5`;
     form.querySelectorAll('[data-contrasto]').forEach(b => { b.disabled = Number(o.contrasto) === (Number(b.dataset.contrasto) < 0 ? 1 : 5); });
-    const modello = MODELLI[o.tipo];
-    fogli = modello.ok(p) ? modello.fogli(p, { ...o, versione }) : [];
+    const modello = MODELLI[tipo];
+    fogli = modello.ok(p, o) ? modello.fogli(p, { ...o, versione, ...(solo && { prezzi: o.valore }) }) : [];
+    const mm = fogli.map(c => c.qrMm).filter(Boolean), [da, a] = [Math.min(...mm), Math.max(...mm)];
+    $('#campo-qr').hidden = !mm.length;
+    $('#qr-valore').textContent = mm.length ? `${da === a ? a : `${da}–${a}`} mm${Number(o.qrDim) === 100 ? ' (max)' : ''}` : '';
     const box = $('#stampa-fogli');
     box.replaceChildren(...fogli);
     fogli.forEach((c, n) => { c.style.width = `${o.larghezza}mm`; c.setAttribute('role', 'img'); c.setAttribute('aria-label', `Etichetta ${n + 1} di ${fogli.length}`); });
