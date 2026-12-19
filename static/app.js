@@ -150,7 +150,7 @@ async function route() {
   // Le viste elenco (schede, tabella, riepilogo) sono la destinazione di "Indietro".
   if (!a || a === 'pezzi' || (a === 'tabella' && b !== 'pacchi') || a === 'riepilogo') state.ultimaLista = location.hash || '#/pezzi/collezione';
 
-  const navKey = (a === 'pacchi' || a === 'pacco' || a === 'pagamenti' || (a === 'tabella' && b === 'pacchi')) ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
+  const navKey = (a === 'pacchi' || a === 'pacco' || a === 'stampa' || a === 'pagamenti' || (a === 'tabella' && b === 'pacchi')) ? 'pacchi' : a === 'riepilogo' ? 'riepilogo' : (a === 'pezzi' && b === 'archivio') ? 'archivio' : (a === 'pezzi' || !a) ? 'collezione' : null;
   document.querySelectorAll('.nav a').forEach(el => el.classList.toggle('on', el.dataset.r === navKey));
 
   try {
@@ -159,6 +159,7 @@ async function route() {
     if (a === 'pacchi') return await listaPacchi();
     if (a === 'pagamenti') return await pagamentiPerDestinatario();
     if (a === 'pacco' && b) return await moduloPacco(b.startsWith('nuovo') ? null : b);
+    if (a === 'stampa' && b) return await paginaStampa(b);
     if (a === 'tabella' && b === 'pacchi') return await tabellaPacchi();
     if (a === 'tabella') return await tabella(b === 'archivio' ? 'archive' : 'collection');
     if (a === 'pezzo' && b) return await dettaglio(b);
@@ -2481,6 +2482,11 @@ async function moduloPacco(id) {
           <a class="btn soft" id="scarica-nota-blocco" href="/api/packages/${p.id}/nota?blocco=1" download title="Senza i prezzi dei singoli pezzi, lo sconto e la spedizione: solo il totale a blocco">
             <span>A blocco</span><small>Solo il totale</small></a>
         </div>
+      </section>
+      <section class="panel">
+        <h2>Etichette</h2>
+        <a class="btn soft" href="#/stampa/${p.id}">🏷️ Stampa etichette</a>
+        <p class="hint">Per stampanti termiche, anche via Bluetooth. Salva prima le modifiche al pacco.</p>
       </section>` : ''}
 
       <div class="form-bar">
